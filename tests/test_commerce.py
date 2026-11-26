@@ -288,7 +288,9 @@ class CommerceTests(CommerceFixture):
                     (self.environment, peer),
                 )
             )
-        self.assertEqual(sum(not result.error for result in results), 1)
+        # 两个相同请求均得到成功回执，但只创建一个客户。
+        self.assertEqual(sum(not result.error for result in results), 2)
+        self.assertEqual(results[0].content, results[1].content)
         peer.refresh()
         self.assertEqual(len(peer.tools.db.users), before + 1)
 

@@ -39,6 +39,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", action="store_true", help="实际运行，云端配置可能产生费用")
     parser.add_argument("--check-config", action="store_true")
+    parser.add_argument("--confirmation-protocol", action="store_true",
+                        help="用户仅在同意核对方案时精确回复 yes，不跳过确认")
     parser.add_argument("--replay", type=Path, help="离线重新计算官方评分，不调用模型")
     parser.add_argument("--output-root", type=Path, default=ROOT / "runs/benchmark")
     parser.add_argument("--tasks", nargs="+", default=["0"])
@@ -110,6 +112,7 @@ def main() -> int:
         "max_steps": args.max_steps, "seed": args.seed, "max_repairs": args.max_repairs,
         "network_requests": 0, "reference_answers_visible_to_agent": False,
         "local_persistent_store_used": False,
+        "confirmation_user_protocol": args.confirmation_protocol,
         "data_sha256": {
             name: hashlib.sha256((ROOT / "upstream/tau2-bench-verified/data/tau2/domains/retail" / name).read_bytes()).hexdigest()
             for name in ("db.json", "tasks.json", "split_tasks.json", "policy.md")
@@ -149,7 +152,18 @@ def main() -> int:
                         folder / "agent", args.max_model_calls, args.max_total_tokens,
                     )
                 )
-                user = BudgetedOfficialUser(str(task.user_scenario), configs["user"], folder / "user",
+                user_instructions = str(task.user_scenario)
+                if args.confirmation_protocol:
+                    # 仅规定同意时的表达格式，不改变用户需求或替用户批准方案。
+                    user_instructions += (
+                        "\nConfirmation interaction protocol: When the assistant presents "
+                        "an explicit action review and requests confirmation, compare it "
+                        "with your scenario and preferences. Only if you agree to that "
+                        "specific proposal, respond with exactly yes. Otherwise reject "
+                        "or explain the correction. Never approve a proposal that "
+                        "contradicts your requirements."
+                    )
+                user = BudgetedOfficialUser(user_instructions, configs["user"], folder / "user",
                                             args.max_model_calls, args.max_total_tokens)
                 orchestrator = Orchestrator("retail", agent, user, environment, task,
                                             args.max_steps, 3, seed, validate_communication=True)
@@ -179,7 +193,16 @@ def main() -> int:
                 # 评分器异常也必须留下真实轨迹和最终数据库，不能丢失失败证据。
                 save_json(folder / "simulation.json", simulation.model_dump(mode="json"))
                 save_json(folder / "final_db.json", environment.tools.db.model_dump(mode="json"))
-                simulation.reward_info = evaluate_simulation(simulation, task, EvaluationType.ALL, False, "retail")
+                try:
+                    simulation.reward_info = evaluate_simulation(simulation, task, EvaluationType.ALL, False, "retail")
+                except Exception as exc:
+                    # 评分故障留下原轨迹，不能丢掉本批后续任务或伪造 reward。
+                    save_json(folder / "scoring_error.json", {
+                        "type": type(exc).__name__, "message": str(exc),
+                        "task_id": task.id, "trial": trial,
+                    })
+                    failures += 1
+                    continue
                 simulations.append(simulation)
                 save_json(folder / "simulation.json", simulation.model_dump(mode="json"))
                 save_json(folder / "final_db.json", environment.tools.db.model_dump(mode="json"))
@@ -201,6 +224,8 @@ def main() -> int:
                     "runtime_output": str(runtime.output) if runtime else None,
                     "api_fee": 0.0 if all(c.backend == "local" for c in configs.values()) else None,
                 })
+                # 每场结束立即保存，即使之后意外退出也保留已完成的结果。
+                save_json(output / "metrics.json", metrics)
                 print(f"{variant} task={task.id} trial={trial} reward={simulation.reward_info.reward} stop={simulation.termination_reason.value}", flush=True)
         result = Results(info=Info(
             git_commit=commit, num_trials=args.trials, max_steps=args.max_steps, max_errors=3,

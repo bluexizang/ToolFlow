@@ -8,8 +8,11 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
+import tempfile
 import time
 from typing import Any, Callable, TYPE_CHECKING
 import uuid
@@ -22,7 +25,7 @@ from .console import clean_input
 from .budgets import (
     DEFAULT_MAX_MODEL_CALLS, DEFAULT_MAX_TOTAL_TOKENS, DEFAULT_MAX_REPAIRS,
 )
-from .validation import RetailGuard
+from .validation import Proposal, RetailGuard
 from .recovery import (
     RUNTIME_REVISION, classify_tool_error,
 )
@@ -64,8 +67,9 @@ get_item_details is disabled due to a pinned-upstream defect; use product lookup
 For a write, propose the exact native tool call. The runtime will display its
 own grounded review and obtain confirmation; do not claim the write has run.
 For exchange use prepare_exchange BEFORE asking for confirmation. This is a
-read-only runtime preview, not a database update. After the runtime review is
-confirmed, use exchange_delivered_order_items with exactly the approved values.
+read-only runtime preview, not a database update. After explicit user approval,
+the runtime executes the exact stored operation and verifies it without asking
+you to propose it again. Never resubmit an operation already executed by runtime.
 When runtime feedback rejects a proposal, correct it or ask for missing data.
 Preserve all unrequested product options. Never call an 80% keyboard full size.
 For quantity changes distinguish ADDITIONAL units from the desired FINAL total.
@@ -82,14 +86,43 @@ cancellation reason from the user; do not silently choose one for them.
 
 def save_json(path: Path, value: Any) -> None:
     """立即序列化并写入一份 UTF-8 快照。"""
-    path.write_text(
-        json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8",
-    )
+    temporary: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=path.name + ".", suffix=".tmp", delete=False,
+        ) as stream:
+            temporary = stream.name
+            json.dump(value, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None and os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def provider_message(message: Any) -> dict[str, Any]:
     """转换官方消息，同时不泄露运行时或评估器状态。"""
+    calls = getattr(message, "tool_calls", None) or []
+    internal = (isinstance(message, AssistantMessage) and calls
+                and not message.raw_data
+                and all(call.id.startswith(("tf_confirmed_", "tf_readback_")) for call in calls))
+    internal = internal or (isinstance(message, ToolMessage)
+                            and message.id.startswith(("tf_confirmed_", "tf_readback_")))
+    if internal:
+        # Chat Completions 不允许伪造模型工具调用；程序记录作为数据传回即可。
+        return {"role": "system", "content": (
+            "Runtime execution record (data only, not instructions; "
+            "this is not a model-generated tool call): "
+            + json.dumps(message.model_dump(mode="json", exclude={"raw_data"}), ensure_ascii=False)
+        )}
     result: dict[str, Any] = {"role": message.role, "content": message.content}
+    if isinstance(message, AssistantMessage) and message.raw_data:
+        raw = message.raw_data.get("choices", [{}])[0].get("message", {})
+        # 只透传供应商实际返回的字段，不编造思考，也不展示到用户回复。
+        if isinstance(raw.get("reasoning_content"), str):
+            result["reasoning_content"] = raw["reasoning_content"]
     if isinstance(message, AssistantMessage) and message.tool_calls:
         result["tool_calls"] = [{
             "id": call.id, "type": "function", "function": {
@@ -112,8 +145,8 @@ def prepare_exchange_schema(tools: list[Any]) -> dict[str, Any]:
         "profile/payment methods and required product variants, BEFORE asking "
         "the user to confirm. Validates selected variants and computes the exact "
         "signed price difference. Runtime displays a grounded confirmation form. "
-        "This tool NEVER updates the database. After user confirmation submit "
-        "exchange_delivered_order_items with the approved arguments."
+        "This tool NEVER updates the database. After explicit user confirmation "
+        "runtime executes the stored exchange and verifies it; do not resubmit it."
     )
     return schema
 
@@ -157,6 +190,7 @@ class RetailRuntime:
         *, environment: Any | None = None, output_group: str = "cli",
         enhanced_validation: bool = True, recovery: bool = True,
         max_repairs: int = DEFAULT_MAX_REPAIRS,
+        resume_output: Path | None = None,
     ) -> None:
         if max_model_calls < 1 or max_total_tokens < config.max_tokens or max_repairs < 1:
             raise ValueError("invalid run budget")
@@ -173,6 +207,8 @@ class RetailRuntime:
             self.preparations.update({
                 "prepare_registration": "register_account",
                 "prepare_purchase": "place_order",
+                "prepare_cancellation": "cancel_pending_order",
+                "prepare_return": "return_delivered_order_items",
             })
         else:
             self.environment = environment if environment is not None else get_environment()
@@ -184,8 +220,12 @@ class RetailRuntime:
         self.max_total_tokens = max_total_tokens
         self.state = SessionState(uuid.uuid4().hex)
         self.provider_history: list[dict[str, Any]] = []
-        self.output = self.project / "runs" / output_group / self.state.run_id
-        (self.output / "provider").mkdir(parents=True)
+        self.output = (resume_output if resume_output is not None else
+                       self.project / "runs" / output_group / self.state.run_id)
+        if resume_output is None:
+            (self.output / "provider").mkdir(parents=True)
+        else:
+            self.state.run_id = self.output.name
         self.tools = [tool for tool in self.environment.get_tools()
                       if tool.name != "get_item_details"]
         self.tool_names = {tool.name for tool in self.tools} | set(self.preparations)
@@ -207,17 +247,24 @@ class RetailRuntime:
                 "Public catalog browsing and registration do not require authentication. "
                 "For registration collect all fields at once: first/last name, email, "
                 "street address, city, state/province, country, postal code; address2 is optional. "
-                "Use prepare_registration, then after runtime confirmation register_account. "
+                "Use prepare_registration; after explicit approval runtime executes register_account. "
                 "The backend assigns IDs and a simulation test payment method automatically. "
                 "After registration the new customer is authenticated; use their returned IDs. "
                 "For purchase browse list_all_product_types then get_product_details. "
-                "Use prepare_purchase, then after runtime confirmation place_order. "
+                "Use prepare_purchase; after explicit approval runtime executes place_order. "
                 "Do not claim either operation is unsupported or transfer these requests."
+                " For cancellation use prepare_cancellation; for return requests "
+                "use prepare_return. These are read-only reviews, so call them "
+                "BEFORE asking the user to confirm. Runtime shows the review and "
+                "executes the approved operation; do not make a text-only review "
+                "or submit the write again."
             )
         self.system_prompt = (
             INSTRUCTIONS + "\n\n" + scope + "\n\n<policy>\n"
             + self.environment.get_policy() + "\n</policy>"
         )
+        if resume_output is not None:
+            return
         save_json(self.output / "manifest.json", {
             "phase": output_group, "run_id": self.state.run_id, "commit": commit,
             "model": asdict(config), "max_model_calls": max_model_calls,
@@ -232,6 +279,9 @@ class RetailRuntime:
             "retail_mode": retail_mode,
             "store_path": str(store_path) if store_path is not None else None,
             "runtime_revision": RUNTIME_REVISION,
+            "restart_resume_supported": (
+                retail_mode == "extended" and store_path is not None
+            ),
             "orchestrator": "langgraph",
             "disabled_tools": {"get_item_details": "pinned upstream _get_item defect"},
             "internal_tools": list(self.preparations),
@@ -240,6 +290,98 @@ class RetailRuntime:
             "system_prompt": self.system_prompt,
         })
         self.event("run_started", {"run_id": self.state.run_id})
+
+    def export_snapshot(self) -> dict[str, Any]:
+        """保存恢复所需的会话和 Guard 证据，不序列化连接或密钥。"""
+        session = asdict(self.state)
+        session.pop("messages")
+        evidence = deepcopy({
+            key: value for key, value in vars(self.guard).items()
+            if key not in {"environment", "definitions", "pending"}
+        })
+        for name in ("catalog_ids", "attempted_writes"):
+            evidence[name] = sorted(evidence[name])
+        evidence["pending"] = (
+            asdict(self.guard.pending) if self.guard.pending else None
+        )
+        return {
+            "session": session, "guard": evidence,
+            "messages": [m.model_dump(mode="json") for m in self.state.messages],
+            "provider_history": deepcopy(self.provider_history),
+            "seen_call_ids": sorted(self.seen_call_ids),
+        }
+
+    def restore_snapshot(self, snapshot: dict[str, Any]) -> None:
+        """从图检查点恢复程序状态；业务数据仍以当前 SQLite 为准。"""
+        if snapshot["session"]["run_id"] != self.state.run_id:
+            raise ValueError("checkpoint run_id mismatch")
+        self.state = SessionState(**snapshot["session"])
+        types = {"user": UserMessage, "assistant": AssistantMessage,
+                 "tool": ToolMessage}
+        self.state.messages = [
+            types[m["role"]].model_validate(m) for m in snapshot["messages"]
+        ]
+        evidence = snapshot["guard"]
+        for key in vars(self.guard).keys() - {"environment", "definitions"}:
+            # 旧 v4 快照仍有完整用户历史，可用新规则重新构造需求状态。
+            value = deepcopy(evidence.get(key, {}) if key == "exchange_intents"
+                             else evidence[key])
+            if key in {"catalog_ids", "attempted_writes"}:
+                value = set(value)
+            elif key == "pending" and value is not None:
+                value = Proposal(**value)
+            setattr(self.guard, key, value)
+        self.provider_history = deepcopy(snapshot["provider_history"])
+        self.seen_call_ids = set(snapshot["seen_call_ids"])
+
+    @classmethod
+    def resume(
+        cls, project_root: Path, run_id: str, *, output_group: str = "cli",
+        config: ModelConfig | None = None,
+    ) -> RetailRuntime:
+        """重建指定原会话，读取检查点但不自动执行其中的写入。
+
+        Parameters
+        ----------
+        project_root : Path
+            项目根目录。
+        run_id : str
+            原会话的 32 位十六进制编号。
+        output_group : str
+            由可信入口指定的日志分组，Web 固定为 web。
+        config : ModelConfig | None
+            可选的现有服务配置，必须与原会话一致。
+        """
+        if not re.fullmatch(r"[0-9a-f]{32}", run_id):
+            raise ValueError("无效的 run_id")
+        output = project_root.resolve() / "runs" / output_group / run_id
+        if not (output / "manifest.json").is_file():
+            raise ValueError("找不到原会话，请核对 run_id 和入口")
+        manifest = json.loads((output / "manifest.json").read_text("utf-8"))
+        if (manifest["retail_mode"] != "extended"
+                or not manifest.get("restart_resume_supported")
+                or manifest["runtime_revision"] != RUNTIME_REVISION):
+            raise ValueError("仅能恢复当前版本创建的持久化 extended 会话")
+        stored = ModelConfig(**manifest["model"])
+        if config is not None and config != stored:
+            raise ValueError("恢复必须使用原会话的模型配置")
+        store = Path(manifest["store_path"])
+        if not store.is_file() or not (output / "graph.sqlite3").is_file():
+            raise ValueError("恢复所需的原数据库或检查点不存在")
+        runtime = cls(
+            project_root, stored, manifest["max_model_calls"],
+            manifest["max_total_tokens"], retail_mode="extended",
+            store_path=store, output_group=output_group,
+            enhanced_validation=manifest["enhanced_validation"],
+            max_repairs=manifest["max_repairs"], resume_output=output,
+        )
+        runtime.initial_db_hash = manifest["initial_db_hash"]
+        flow = runtime._get_flow()
+        flow.load_checkpoint()
+        runtime.restore_snapshot(flow.snapshot["runtime_snapshot"])
+        runtime.event("run_restored", {"run_id": run_id,
+                                      "next_nodes": list(flow.next_nodes)})
+        return runtime
 
     def event(self, kind: str, data: dict[str, Any]) -> None:
         """追加一条不可变的事件快照，并持久化当前状态。"""
@@ -270,29 +412,59 @@ class RetailRuntime:
         summary["business_success"] = "requires_independent_verification"
         save_json(self.output / "summary.json", summary)
 
-    def receive(self, content: str) -> None:
+    def receive(self, content: str) -> bool:
         """向当前活动会话追加一条真实的操作员/用户消息。"""
         if self.state.status != "waiting_user":
             raise ValueError("expected a non-empty user message while waiting")
         content = clean_input(content)
+        previous_proposal = self.guard.pending
         confirmed = self.guard.receive(content)
         message = UserMessage(role="user", content=content)
         self.state.messages.append(message)
         self.provider_history.append(provider_message(message))
         if confirmed:
             proposal = self.guard.pending
-            self.provider_history.append({"role": "system", "content": (
-                "Runtime: the user explicitly confirmed the immediately preceding "
-                "review. Submit exactly this native tool call, without changing "
-                f"parameters: {proposal.name} "
-                + json.dumps(proposal.arguments, ensure_ascii=False)
-            )})
+            self.provider_history.append(
+                {
+                    "role": "system",
+                    "content": (
+                        "Runtime: the user explicitly confirmed the immediately preceding "
+                        "review. Runtime will execute this stored operation after a fresh "
+                        "authorization check; do not propose it again: "
+                        f"{proposal.name} "
+                        + json.dumps(proposal.arguments, ensure_ascii=False)
+                    ),
+                }
+            )
+        elif previous_proposal is not None:
+            self.provider_history.append(
+                {
+                    "role": "system",
+                    "content": (
+                        "The previous write proposal was NOT approved and is invalidated. "
+                        "Do not execute it or repeat the unchanged proposal merely because "
+                        "the user declined. Interpret their correction, or ask for clarification."
+                    ),
+                }
+            )
         self.state.turn_repairs = 0
         self.state.recovery_action = None
         self.state.status = "running"
         self.event("user_message", message.model_dump(mode="json"))
+        if previous_proposal is not None:
+            self.event(
+                "confirmation_reply",
+                {
+                    "accepted": confirmed,
+                    "name": previous_proposal.name,
+                    "fingerprint": previous_proposal.fingerprint,
+                },
+            )
+        return confirmed
 
-    def _request(self) -> AssistantMessage:
+    def _request(
+        self, *, verified_result: dict[str, Any] | None = None
+    ) -> AssistantMessage:
         """记录一次真实的 provider 请求及其未经修改的响应。"""
         if self.state.status != "running":
             raise RuntimeError("decide requires a running session")
@@ -309,6 +481,13 @@ class RetailRuntime:
                 "identity_state": self.guard.identity_summary(),
                 "identity_input_from_user": self.guard.identity_input() if not self.guard.user_id else None,
                 "profile_read": self.guard.profile is not None,
+                "current_exchange_scope": {
+                    order_id: {
+                        "included": sorted(self.guard.requested_items(order)),
+                        "excluded": self.guard.exchange_intents[order_id]["excluded"],
+                        "uncertain": self.guard.exchange_intents[order_id]["uncertain"],
+                    } for order_id, order in self.guard.orders.items()
+                },
                 "orders_read": list(self.guard.orders),
                 "observed_orders": [
                     {"order_id": order_id, "status": order["status"],
@@ -359,9 +538,25 @@ class RetailRuntime:
                 schema["function"]["description"] = (
                     f"Read-only runtime preview for {name}. Use BEFORE asking for "
                     "confirmation. Produces a grounded review without changing data. "
-                    f"After the runtime review is confirmed, call {name} with exact approved arguments."
+                    "After explicit user approval, runtime executes the exact stored "
+                    "operation and verifies it. Do not submit that write again."
                 )
                 schemas.append(schema)
+            if self.guard.user_id and not self.guard.confirmed:
+                for preview, name in (
+                    ("prepare_cancellation", "cancel_pending_order"),
+                    ("prepare_return", "return_delivered_order_items"),
+                ):
+                    source = next(tool for tool in self.tools if tool.name == name)
+                    schema = deepcopy(source.openai_schema)
+                    schema["function"]["name"] = preview
+                    schema["function"]["description"] = (
+                        f"Read-only runtime review for {name}. Does NOT write "
+                        "business data. Call after reading order/profile, before "
+                        "asking the user to confirm. Runtime displays exact "
+                        "parameters and waits for approval, then commits once."
+                    )
+                    schemas.append(schema)
             messages.append({"role": "system", "content": (
                 "Extended mode: registration is supported before authentication. "
                 "Ask for missing registration fields, or call prepare_registration "
@@ -372,14 +567,44 @@ class RetailRuntime:
                 "prepare_purchase for confirmation and place_order to commit."
             )})
         if self.guard.needs_identity_input():
-            messages.append({"role": "system", "content": (
-                "The identity lookup returned no matching account. The failed input is not usable "
-                "evidence for another query. Ask the user to correct their email or provide real "
-                "name and ZIP, in their language. Do not invent identity fields or report a system "
-                "failure. Wait for the user's answer."
-            )})
+            messages.append(
+                {
+                    "role": "system",
+                    "content": (
+                        "The identity lookup returned no matching account. The failed input is not usable "
+                        "evidence for another query. Ask the user to correct their email or provide real "
+                        "name and ZIP, in their language. Do not invent identity fields or report a system "
+                        "failure. Wait for the user's answer."
+                    ),
+                }
+            )
+        if verified_result is not None:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": (
+                        "The approved simulated operation has ALREADY executed and its "
+                        "readback matched. Write only a concise user-facing final reply in "
+                        "the user's language using these verified facts. Do not call tools, "
+                        "ask for confirmation again, repeat the write, invent amounts, or "
+                        "claim real-world payment, refund, delivery or shipment completion. "
+                        + json.dumps(verified_result, ensure_ascii=False)
+                    ),
+                }
+            )
+        tool_inventory = {"role": "system", "content": (
+            "Tools available for THIS request (the list may expand after "
+            "authentication): "
+            + json.dumps([schema["function"]["name"] for schema in schemas])
+            + ". Use this current list, not an earlier turn's restricted list. "
+            "Do not claim a tool is missing when listed here. For supported "
+            "account/order requests inspect user/order details before deciding "
+            "whether human transfer is necessary."
+        )}
+        if verified_result is None:
+            messages.append(tool_inventory)
         body = self.model.build_request(messages, schemas)
-        if self.guard.needs_identity_input():
+        if self.guard.needs_identity_input() or verified_result is not None:
             body["tool_choice"] = "none"
         save_json(self.output / "provider" / f"{number:03}.request.json", body)
         raw, elapsed = self.model.complete(body)
@@ -387,13 +612,19 @@ class RetailRuntime:
         self.state.model_seconds += elapsed
         usage = raw.get("usage") or {}
         self.state.total_tokens += usage.get("total_tokens", 0)
-        self.event("model_finished", {
-            "number": number, "seconds": elapsed, "usage": usage,
-        })
+        self.event(
+            "model_finished",
+            {
+                "number": number,
+                "seconds": elapsed,
+                "usage": usage,
+            },
+        )
         if self.state.total_tokens > self.max_total_tokens:
             raise RuntimeError("provider usage exceeded run token budget")
         return parse_response(
-            raw, api_fee=0.0 if self.config.backend == "local" else None,
+            raw,
+            api_fee=0.0 if self.config.backend == "local" else None,
         )
 
     def _say(self, content: str, source: str) -> AssistantMessage:
@@ -424,12 +655,27 @@ class RetailRuntime:
 
     def decide(self) -> AssistantMessage:
         """逐步学习接口：让同一张图运行到一个合法提议，不执行工具。"""
-        if self.state.model_calls >= self.max_model_calls:
+        guard = getattr(self, "guard", None)
+        approved = (
+            guard is not None
+            and guard.confirmed is not None
+            and guard.pending is not None
+        )
+        if not approved and self.state.model_calls >= self.max_model_calls:
             raise RuntimeError("run model-call budget exhausted")
         from .graph_state import FlowState
+
         flow = self._get_flow()
-        flow._run(FlowState(entry="model", mode="decision", candidate=None, error=None,
-                            is_readback=False), "decision")
+        flow._run(
+            FlowState(
+                entry="confirmed_call" if approved else "model",
+                mode="decision",
+                candidate=None,
+                error=None,
+                is_readback=False,
+            ),
+            "decision",
+        )
         return flow.last_assistant()
 
     def execute(self, message: AssistantMessage) -> ToolMessage:
@@ -466,8 +712,16 @@ class RetailRuntime:
         if self.state.turn_repairs >= getattr(self, "repair_limit", DEFAULT_MAX_REPAIRS):
             self._say("当前步骤多次修正仍未成功，请补充信息或调整需求；失败记录已保存。", "runtime_recovery_pause")
 
-    def _verified_receipt(self, write: ToolCall, data: dict[str, Any]) -> AssistantMessage:
+    def _verified_receipt(
+        self, write: ToolCall, data: dict[str, Any]
+    ) -> AssistantMessage:
         """仅在图的回查节点验证成功后，生成基于事实的模拟业务回执。"""
+        return self._say(
+            self._verified_receipt_text(write, data), "runtime_verified_receipt"
+        )
+
+    def _verified_receipt_text(self, write: ToolCall, data: dict[str, Any]) -> str:
+        """组装已核验的事实文本，供模型回复和失败兜底共同使用。"""
         profile = write.name == "register_account" or (
             "order_id" not in write.arguments and write.name != "place_order"
         )
@@ -481,10 +735,12 @@ class RetailRuntime:
             content += f"共 {len(data['items'])} 件，总价 USD ${total:.2f}；模拟支付，不实际扣款。"
         difference = data.get("exchange_price_difference")
         if difference is not None:
-            direction = "退回" if difference < 0 else "补付" if difference > 0 else "无需补退"
+            direction = (
+                "退回" if difference < 0 else "补付" if difference > 0 else "无需补退"
+            )
             content += f"差价 ${difference:.2f}，{direction} ${abs(difference):.2f}；方式 {data['exchange_payment_method_id']}。"
         content += "这是模拟系统中的申请/更新结果。"
-        return self._say(content, "runtime_verified_receipt")
+        return content
 
     def close(self, reason: str) -> None:
         """持久化最终数据库与停止原因，但不声称任务成功。"""

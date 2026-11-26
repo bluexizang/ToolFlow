@@ -1,8 +1,8 @@
-# ToolFlow
+# Reliable Retail Service Agent
 
-**基于真实 Retail 环境的可靠工具调用 Agent：观察、校验、确认、执行、回读与恢复。**
+**Reliable Retail Service Agent（ToolFlow）**
 
-ToolFlow 是一个持续迭代的 LLM Agent 算法工程学习与实验项目。它接入 [τ²-Bench-Verified](https://github.com/amazon-agi/tau2-bench-verified) 的 Retail 模拟环境，支持真实用户多轮交互和官方 Benchmark 编排，探索工具调用失败后的有效反馈、缺失信息补问和重复写入保护。
+面向零售业务流程的可靠工具调用智能体，基于 [τ²-Bench-Verified](https://github.com/amazon-agi/tau2-bench-verified) Retail 模拟环境，研究多轮交互中的工具调用、业务规则校验、关键操作确认、执行结果回读、异常恢复与幂等性保障。**ToolFlow** 是本项目沿用的代码包名与仓库代号。
 
 > **当前状态：开发版本，尚无正式模型效果结论。** 已有离线执行契约测试、有限本地模型交互和云端开发对话验证。完整模型对照、测试集泛化、Policy 违规率和误拦截率尚未系统测量；测试回放通过不等于 LLM 成功率。
 
@@ -30,14 +30,17 @@ flowchart LR
     G -->|修正| F[recover 节点]
     F --> M
     G -->|需要确认| C[confirm → wait_user 暂停]
-    C -->|用户回复后恢复| M
+    C -->|明确确认：程序读取已批准方案| P[confirmed_call]
+    P --> A
+    C -->|拒绝或修改需求| M
     G -->|允许执行| A[authorize 执行前复查]
     A --> E[execute 本机工具 / wait_tool 官方执行]
     E --> O[observe 观察结果]
     O -->|查询| M
     O -->|写入| V[prepare_readback → 回查 → verify_readback]
     G -->|文本| W[reply → wait_user]
-    V --> W
+    V --> S[summarize：只生成回复，禁止工具调用]
+    S --> W
 ```
 
 Benchmark 中由官方 Orchestrator 唯一执行工具，Adapter 只生成消息。完整评测依据留在 runner 和 Evaluator，客服 Agent 不接收 evaluation_criteria 或标准动作。
@@ -74,7 +77,7 @@ Base URL 不包含 `/chat/completions`。完整配置会自动使网页出现云
 & 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -u 'D:\projectsgit\ToolFlow\run_web.py'
 ```
 
-打开 `http://127.0.0.1:8765`，选择模型及业务环境后新建对话，确认右侧版本为 `langgraph_v1`。修改源码后需要重启旧服务。
+打开 `http://127.0.0.1:8765`，选择模型及业务环境后新建对话，确认右侧版本为 `langgraph_extended_recovery_v4`。修改源码后需要重启旧服务。
 
 |环境|数据与用途|
 |---|---|
@@ -89,9 +92,27 @@ Base URL 不包含 `/chat/completions`。完整配置会自动使网页出现云
 & 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -u 'D:\projectsgit\ToolFlow\run_cli.py' --backend cloud --retail-mode extended
 ```
 
-控制台支持 `/send`、`/finish`、`/new`、`/status` 和核对单中的 `/confirm`。网页刷新可以接回仍运行的标签页会话；服务重启不会自动迁移聊天内存或续跑写入。
+控制台支持 `/send`、`/finish`、`/new`、`/status` 和核对单中的 `/confirm`。本版本创建的持久化 extended 会话可用 `--resume 原run_id` 接回原历史和图执行位置；网页服务重启后可恢复本标签页保存的原会话，也可填写运行编号恢复。
+
+extended 写入使用独立于模型调用编号的操作编号，业务变更与回执在同一 SQLite 事务提交。恢复遇到已提交操作时取回旧结果，不重新写入；未提交操作仍检查批准时的数据库版本。旧版本记录缺少完整快照，不能安全自动续跑；官方模式及无持久数据库的测试会话不提供跨进程恢复。详见 [恢复说明与测试](docs/extended_recovery.md)。
+
+恢复控制台示例（保留原模型配置、预算与数据库）：
+
+```powershell
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -u 'D:\projectsgit\实习项目1\run_cli.py' --resume 原run_id
+```
 
 ## 验证和评测
+
+当前设计见 [核心评测方案](docs/evaluation_plan.md)：复用现有环境，检查真实业务、自动确认和异常中断处理。
+
+2026-11-23 实测见 [核心评测结果](docs/evaluation_results.md)：8 个真实业务任务通过，107 项离线回归通过；同时发现写后模型总结的云端协议兼容缺陷，不能把业务成功等同于整条回复链路正常。
+
+同日修补后：110 项离线回归通过，12 次真实写后模型回复均正常；同批业务复测为 7/8，另发现用户撤回部分需求时被旧商品规则误拦截，详见报告第九节。
+
+extended 幂等与会话恢复修订：124 项离线回归通过，包含提交前/后强制终止并恢复原图、跨重启取回旧回执、原 run_id 与 Guard 重建，以及 CLI/Web 恢复入口。此项为工程验证，不是新的模型效果成绩。
+
+**extended 最新专项评测**见 [修复与结果](docs/extended_evaluation_results.md)：中英文换货改口已实际通过，完整复测 8/8；最终源码轮前 6 项通过，后 2 项因云服务余额不足（HTTP 402）中止。最终离线回归 138 项全部通过。注册购买、确认与恢复均使用独立 extended SQLite，不再用官方模式成绩代替。
 
 离线验收无需 API Key 或 GPU 模型：
 
@@ -113,7 +134,7 @@ Base URL 不包含 `/chat/completions`。完整配置会自动使网页出现云
 
 ## 代码导航
 
-当前目录只保留本版本源码、测试和四份文档。先读 `docs/langgraph_guide.md`，再读 `toolflow/graph.py:build_graph`；首次阅读无需进入第三方目录。
+当前目录只保留本版本源码、测试和当前版本文档。先读 `docs/langgraph_guide.md`，再读 `toolflow/graph.py:build_graph`；首次阅读无需进入第三方目录。
 
 ```text
 ToolFlow/
@@ -123,8 +144,8 @@ ToolFlow/
 ├─ requirements.txt        唯一依赖清单
 ├─ toolflow/               自研图、模型接口、业务规则与网页服务
 ├─ tests/                  当前版本离线回归
-├─ tools/                  上游获取、离线验收两个脚本
-├─ docs/                   中文导读、架构、开发说明、当前状态
+├─ tools/                  上游获取、离线验收与 extended 专项评测
+├─ docs/                   中文导读、架构、开发说明、当前状态与评测方案
 ├─ .github/                GitHub Actions 离线 CI
 ├─ upstream/               固定版本的官方代码和模拟数据，仅本机
 ├─ .deps/                  隔离 Python 依赖，仅本机
@@ -142,6 +163,7 @@ ToolFlow/
 |toolflow/runtime.py|会话、决策、交互执行、回读和审计|
 |toolflow/graph.py / graph_state.py|唯一 LangGraph 编排、暂停恢复和图状态|
 |toolflow/validation.py / recovery.py|证据校验、身份状态、确认与错误分流|
+|toolflow/exchange_intent.py|换货当前需求状态与来源事件，处理新增、撤回与范围替换|
 |toolflow/commerce.py|注册购买扩展与 SQLite 事务|
 |toolflow/web.py|本机 HTTP、会话串行与请求去重|
 |tests/|离线契约和回归测试|

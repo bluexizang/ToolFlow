@@ -22,7 +22,7 @@ def comparison_report(rows: list[dict[str, Any]], path: Path) -> None:
     for row in rows:
         groups[row["variant"]].append(row)
         pairs[(row["task_id"], row["trial"], row["seed"])][row["variant"]] = row["reward"]
-    lines = ["# ToolFlow 对照报告", "", "这是实际选定任务上的描述性统计，不能代表全量 Benchmark 排名。", "",
+    lines = ["# Reliable Retail Service Agent 对照报告", "", "这是实际选定任务上的描述性统计，不能代表全量 Benchmark 排名。", "",
              "|方法|试验数|平均官方奖励|正常结束比例|平均 Agent 调用|平均 Agent tokens|工具错误|",
              "|---|---:|---:|---:|---:|---:|---:|"]
     for variant, items in groups.items():

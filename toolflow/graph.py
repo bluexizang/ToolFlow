@@ -7,9 +7,12 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from copy import deepcopy
+from contextlib import contextmanager
 import json
+import os
 import time
-from typing import Any, Callable, TYPE_CHECKING
+from typing import Any, Callable, Iterator, TYPE_CHECKING
 import uuid
 
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -42,6 +45,7 @@ class ToolFlowGraph:
         self.snapshot: dict[str, Any] = {}
         self.next_nodes: tuple[str, ...] = ()
         self.mode: str | None = None
+        self.checkpoint_id: str | None = None
         topology = self.builder.compile().get_graph().draw_mermaid()
         (runtime.output / "graph.mmd").write_text(topology, encoding="utf-8")
 
@@ -50,6 +54,7 @@ class ToolFlowGraph:
         graph = StateGraph(FlowState)
         for name in (
             "receive",
+            "confirmed_call",
             "model",
             "validate",
             "recover",
@@ -61,15 +66,42 @@ class ToolFlowGraph:
             "observe",
             "prepare_readback",
             "verify_readback",
+            "summarize",
             "wait_user",
         ):
-            graph.add_node(name, getattr(self, name))
+            graph.add_node(name, self.persist_runtime_node(name))
         graph.add_conditional_edges(
             START,
             lambda s: s["entry"],
-            {name: name for name in ("receive", "model", "authorize", "observe")},
+            {
+                name: name
+                for name in (
+                    "receive",
+                    "model",
+                    "confirmed_call",
+                    "authorize",
+                    "observe",
+                )
+            },
         )
-        graph.add_edge("receive", "model")
+        for node in ("receive", "wait_user"):
+            graph.add_conditional_edges(
+                node,
+                lambda s: s["route"],
+                {
+                    "model": "model",
+                    "confirmed_call": "confirmed_call",
+                },
+            )
+        graph.add_conditional_edges(
+            "confirmed_call",
+            lambda s: s["route"],
+            {
+                "authorize": "authorize",
+                "recover": "recover",
+                "end": END,
+            },
+        )
         graph.add_conditional_edges(
             "model",
             lambda s: "recover" if s["error"] else "validate",
@@ -95,7 +127,7 @@ class ToolFlowGraph:
                 "end": END,
             },
         )
-        for node in ("confirm", "reply", "verify_readback"):
+        for node in ("confirm", "reply", "summarize"):
             graph.add_conditional_edges(
                 node,
                 self.after_reply,
@@ -135,12 +167,86 @@ class ToolFlowGraph:
                 "wait_tool": "wait_tool",
             },
         )
-        graph.add_edge("wait_user", "model")
+        graph.add_conditional_edges(
+            "verify_readback",
+            lambda s: s["route"],
+            {
+                "summarize": "summarize",
+                "end": END,
+            },
+        )
         return graph
+
+    def persist_runtime_node(
+        self, name: str,
+    ) -> Callable[[FlowState], dict[str, Any]]:
+        """让运行时证据与节点结果进入同一份 LangGraph 检查点。"""
+        action = getattr(self, name)
+
+        def run(state: FlowState) -> dict[str, Any]:
+            result = action(state)
+            if (getattr(self.runtime, "retail_mode", "official") == "extended"
+                    and self.runtime.environment.store_path is not None):
+                result["runtime_snapshot"] = self.runtime.export_snapshot()
+            return result
+
+        return run
+
+    def load_checkpoint(self) -> None:
+        """只读回原会话的图状态，不执行任何待处理节点。"""
+        config = {"configurable": {
+            "thread_id": self.runtime.state.run_id + ":local",
+        }}
+        with self.execution_lock(), SqliteSaver.from_conn_string(
+            str(self.runtime.output / "graph.sqlite3"),
+        ) as saver:
+            graph = self.builder.compile(checkpointer=saver)
+            saved = graph.get_state(config)
+        self.snapshot = dict(saved.values)
+        self.next_nodes = saved.next
+        self.checkpoint_id = (saved.config or {}).get(
+            "configurable", {},
+        ).get("checkpoint_id")
+        self.mode = "local"
+        if not self.snapshot.get("runtime_snapshot"):
+            raise ValueError("该会话没有完整恢复快照，不能安全续跑")
+
+    @contextmanager
+    def execution_lock(self) -> Iterator[None]:
+        """同一运行只允许一个执行者；进程异常结束时由系统释放锁。"""
+        with (self.runtime.output / "execution.lock").open("a+b") as stream:
+            if stream.tell() == 0:
+                stream.write(b"0")
+                stream.flush()
+            stream.seek(0)
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                raise ValueError("原会话仍在执行，请勿同时恢复或提交") from error
+            try:
+                yield
+            finally:
+                stream.seek(0)
+                if os.name == "nt":
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+    def resume_pending(self) -> AssistantMessage | None:
+        """继续原图；待用户回复时不调用模型，不创建新的运行编号。"""
+        if not self.next_nodes or self.next_nodes == ("wait_user",):
+            return None
+        self._run(None, "local")
+        return self.last_assistant()
 
     def _run(
         self,
-        value: FlowState | Command,
+        value: FlowState | Command | None,
         mode: str,
         on_node: Callable[[str, dict[str, Any]], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
@@ -160,12 +266,22 @@ class ToolFlowGraph:
                 + 100,
             ),
         }
+        expected_checkpoint = self.checkpoint_id if self.mode == mode else None
         self.mode = mode
-        with SqliteSaver.from_conn_string(
+        failure: Exception | None = None
+        with self.execution_lock(), SqliteSaver.from_conn_string(
             str(self.runtime.output / "graph.sqlite3")
         ) as saver:
             graph = self.builder.compile(checkpointer=saver)
-            stream = graph.stream(value, config=config, stream_mode="updates")
+            latest = graph.get_state(config)
+            latest_id = (latest.config or {}).get(
+                "configurable", {},
+            ).get("checkpoint_id")
+            if expected_checkpoint is not None and latest_id != expected_checkpoint:
+                raise ValueError("原会话已被其他进程更新，请重新恢复")
+            stream = graph.stream(
+                value, config=config, stream_mode="updates", durability="sync",
+            )
             try:
                 for update in stream:
                     for node, data in update.items():
@@ -177,21 +293,65 @@ class ToolFlowGraph:
                     if should_stop is not None and should_stop():
                         self.runtime.close("web_server_shutdown")
                         break
+            except (OSError, RuntimeError, ValueError) as error:
+                if mode in {"decision", "execution"}:
+                    raise
+                failure = error
             finally:
                 stream.close()
                 state = graph.get_state(config)
                 self.snapshot = dict(state.values)
                 self.next_nodes = state.next
+                self.checkpoint_id = (state.config or {}).get(
+                    "configurable", {},
+                ).get("checkpoint_id")
                 save_json(
                     self.runtime.output / "graph_state.json",
                     {
                         "thread_id": config["configurable"]["thread_id"],
                         "next_nodes": list(state.next),
                         "values": self.snapshot,
-                        "restart_resume_supported": False,
+                        "restart_resume_supported": bool(
+                            self.snapshot.get("runtime_snapshot")
+                        ),
                     },
                 )
+        if failure is not None:
+            self.failure_reply(failure)
         return self.snapshot
+
+    def failure_reply(self, error: Exception) -> None:
+        """保留失败状态并明确告知用户；结果未知时绝不自动重放写入。"""
+        runtime = self.runtime
+        nodes = set(self.next_nodes)
+        data = self.snapshot.get("call")
+        call = ToolCall.model_validate(data) if data else None
+        execution_failed = bool(nodes & {"execute", "wait_tool", "observe", "verify_readback"})
+        uncertain = execution_failed and (
+            bool(self.snapshot.get("is_readback"))
+            or (call is not None and runtime.guard.is_write(call))
+        )
+        if uncertain:
+            content = (
+                "本次操作可能已经提交，但未能完整核实最终结果，当前会话已暂停。"
+                "请勿重复确认或重新提交同一操作。请先查询订单或账户记录，"
+                "必要时联系人工核实，再决定下一步。"
+            )
+        else:
+            content = (
+                "本轮处理发生异常，已停止继续执行。"
+                "本轮没有因本次失败自动重试或提交新的写操作。"
+                "请保留当前记录，核实后新建会话重试；涉及已有订单时先查询状态。"
+            )
+        runtime.event("runtime_error", {
+            "type": type(error).__name__, "message": runtime.model.redact(str(error)),
+            "nodes": list(self.next_nodes), "write_outcome_uncertain": uncertain,
+        })
+        runtime.guard.pending = runtime.guard.confirmed = None
+        message = runtime._say(content, "runtime_failure_notice")
+        runtime.state.recovery_action = "stop"
+        runtime.close("write_outcome_error" if uncertain else "runtime_error")
+        self.snapshot.update(candidate=message.model_dump(mode="json"), failure_reply=True)
 
     def run_user(
         self,
@@ -221,7 +381,7 @@ class ToolFlowGraph:
             )
         self._run(value, mode, on_node, should_stop)
         if self.runtime.state.status in {"stopped", "failed"}:
-            return None
+            return self.last_assistant() if self.snapshot.get("failure_reply") else None
         return self.last_assistant()
 
     def run_tool(
@@ -261,14 +421,78 @@ class ToolFlowGraph:
 
     def receive(self, state: FlowState) -> dict[str, Any]:
         """把用户消息写入会话和下一次模型请求历史。"""
-        self.runtime.receive(state["user_input"])
-        return {"error": None, "candidate": None, "is_readback": False}
+        approved = self.runtime.receive(state["user_input"])
+        return {
+            "error": None,
+            "candidate": None,
+            "is_readback": False,
+            "verified_receipt": None,
+            "route": "confirmed_call" if approved else "model",
+        }
+
+    def confirmed_call(self, state: FlowState) -> dict[str, Any]:
+        """从已确认方案构造实际调用，不再让模型重复生成同一组参数。
+
+        调用使用独立的程序 ID，并进入正常授权节点；这里不修改数据库。
+        """
+        from .runtime import provider_message
+
+        runtime = self.runtime
+        proposal = runtime.guard.pending
+        if proposal is None or runtime.guard.confirmed != proposal.fingerprint:
+            raise RuntimeError("there is no explicitly approved proposal")
+        call = ToolCall(
+            id="tf_confirmed_" + proposal.operation_id,
+            name=proposal.name,
+            arguments=deepcopy(proposal.arguments),
+        )
+        if fingerprint(call) != proposal.fingerprint:
+            runtime.guard.pending = runtime.guard.confirmed = None
+            return {
+                "error": {
+                    "code": "STALE_CONFIRMATION",
+                    "detail": "Stored proposal changed; obtain a fresh review.",
+                },
+                "route": "recover",
+            }
+        message = AssistantMessage(role="assistant", tool_calls=[call], cost=0.0)
+        runtime.seen_call_ids.add(call.id)
+        runtime.provider_history.append(provider_message(message))
+        runtime.event(
+            "confirmed_call_created",
+            {
+                "source": "runtime_confirmation",
+                "call": call.model_dump(mode="json"),
+                "fingerprint": proposal.fingerprint,
+            },
+        )
+        if state["mode"] == "decision":
+            runtime.state.messages.append(message)
+            runtime.state.status = "waiting_tool"
+            runtime.event(
+                "assistant_message",
+                {
+                    "source": "runtime_confirmation",
+                    "message": message.model_dump(mode="json"),
+                },
+            )
+        return {
+            "candidate": message.model_dump(mode="json"),
+            "call": call.model_dump(mode="json"),
+            "call_source": "runtime_confirmation",
+            "operation_id": proposal.operation_id,
+            "route": "end" if state["mode"] == "decision" else "authorize",
+        }
 
     def model(self, state: FlowState) -> dict[str, Any]:
         """进行一次原生 Tool Calling 请求，格式错误交给恢复节点。"""
         try:
             candidate = self.runtime._request()
-            return {"candidate": candidate.model_dump(mode="json"), "error": None}
+            return {
+                "candidate": candidate.model_dump(mode="json"),
+                "error": None,
+                "call_source": "model",
+            }
         except ModelProtocolError as error:
             return {
                 "candidate": None,
@@ -291,6 +515,8 @@ class ToolFlowGraph:
                 runtime.guard.check_text(candidate.content)
                 return {"route": "reply"}
             call = candidate.tool_calls[0]
+            if call.id.startswith(("tf_confirmed_", "tf_readback_")):
+                raise ModelProtocolError("provider call ID uses the reserved runtime prefix")
             preparations = getattr(runtime, "preparations", PREPARATIONS)
             if call.name not in runtime.tool_names and call.name not in preparations:
                 raise GuardError(
@@ -508,7 +734,7 @@ class ToolFlowGraph:
             runtime.event(
                 "assistant_message",
                 {
-                    "source": "model",
+                    "source": state.get("call_source", "model"),
                     "message": state["candidate"],
                 },
             )
@@ -541,7 +767,22 @@ class ToolFlowGraph:
         call = ToolCall.model_validate(state["call"])
         started = time.perf_counter()
         self.runtime.event("tool_started", call.model_dump(mode="json"))
-        response = self.runtime.environment.get_response(call)
+        environment = self.runtime.environment
+        if (getattr(self.runtime, "retail_mode", "official") == "extended"
+                and environment.store_path is not None
+                and self.runtime.guard.is_write(call)):
+            # 从执行前检查点恢复时，先查同一操作的回执，再核对旧库版本。
+            environment.expected_write_hash = state.get("before_write")
+            response = environment.get_response(
+                call, operation_id=state.get("operation_id") or call.id,
+            )
+            if environment.last_replayed_operation is not None:
+                self.runtime.event("operation_receipt_reused", {
+                    "operation_id": environment.last_replayed_operation,
+                    "call_id": call.id,
+                })
+        else:
+            response = environment.get_response(call)
         if response.id != call.id:
             raise RuntimeError("official tool correlation changed")
         return {"response": response.model_dump(mode="json"), "started_at": started}
@@ -688,15 +929,62 @@ class ToolFlowGraph:
             raise RuntimeError(
                 "write readback mismatch; inspect state before any retry"
             )
-        message = runtime._verified_receipt(
-            ToolCall.model_validate(state["write_call"]), json.loads(checked.content)
-        )
-        return {"candidate": message.model_dump(mode="json"), "is_readback": False}
+        write = ToolCall.model_validate(state["write_call"])
+        if state["mode"] == "execution":
+            # 逐步调试接口到本步结束，不额外发起模型请求。
+            message = runtime._verified_receipt(write, json.loads(checked.content))
+            return {
+                "candidate": message.model_dump(mode="json"),
+                "is_readback": False,
+                "route": "end",
+            }
+        receipt = runtime._verified_receipt_text(write, json.loads(checked.content))
+        return {"verified_receipt": receipt, "is_readback": False, "route": "summarize"}
+
+    def summarize(self, state: FlowState) -> dict[str, Any]:
+        """执行且回查成功后才请求模型回复；语言生成失败不重做业务操作。"""
+        from .runtime import provider_message
+
+        runtime = self.runtime
+        try:
+            message = runtime._request(
+                verified_result={
+                    "operation": state["write_call"],
+                    "record": json.loads(state["write_result"]),
+                    "verified_receipt": state["verified_receipt"],
+                }
+            )
+            if message.tool_calls:
+                raise ModelProtocolError("post-write reply must not call tools")
+            runtime.guard.check_text(message.content)
+        except (RuntimeError, OSError, ValueError) as error:
+            runtime.event(
+                "final_reply_fallback",
+                {
+                    "type": type(error).__name__,
+                    "message": runtime.model.redact(str(error)),
+                    "write_already_verified": True,
+                },
+            )
+            message = runtime._say(
+                state["verified_receipt"], "runtime_verified_receipt"
+            )
+        else:
+            runtime.state.messages.append(message)
+            runtime.provider_history.append(provider_message(message))
+            runtime.state.status = "waiting_user"
+            runtime.event(
+                "assistant_message",
+                {
+                    "source": "model_postwrite",
+                    "message": message.model_dump(mode="json"),
+                },
+            )
+        return {"candidate": message.model_dump(mode="json")}
 
     def wait_user(self, state: FlowState) -> dict[str, Any]:
         """暂停点自身没有副作用：恢复之后才追加新的用户消息。"""
         value = interrupt({"kind": "user", "message": state.get("candidate")})
         if value.get("kind") != "user":
             raise ValueError("user input required")
-        self.runtime.receive(value["content"])
-        return {"candidate": None, "error": None, "is_readback": False}
+        return self.receive({**state, "user_input": value["content"]})

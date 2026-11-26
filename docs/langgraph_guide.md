@@ -1,6 +1,6 @@
-# ToolFlow：沿着一条消息读懂 LangGraph 版
+# Reliable Retail Service Agent：沿着一条消息读懂 LangGraph 版
 
-更新：2026-11-19，版本 `langgraph_v1`。目录已整理，CLI 入口为 `run_cli.py`，依赖统一为 `requirements.txt`。
+更新：2026-11-23，版本 `langgraph_extended_recovery_v4`。目录已整理，CLI 入口为 `run_cli.py`，依赖统一为 `requirements.txt`。
 
 这次直接替换了原来的手写编排循环。你输入一条消息之后，下一步去问模型、校验、执行工具还是停下来等你，现在由 `toolflow/graph.py` 中的图决定。模型服务、零售数据库和业务规则仍是真实的原有实现。
 
@@ -50,7 +50,9 @@ flowchart TD
     REPLY --> WAITUSER
     VALIDATE -->|写入需要确认| CONFIRM[confirm：显示精确确认单]
     CONFIRM --> WAITUSER
-    WAITUSER -->|收到用户消息，恢复| MODEL
+    WAITUSER -->|明确确认| APPROVED[confirmed_call：读取已批准方案]
+    APPROVED --> AUTHORIZE
+    WAITUSER -->|普通输入 / 拒绝 / 修改| MODEL
     VALIDATE -->|允许的 ToolCall| AUTHORIZE[authorize：执行前再次校验]
     AUTHORIZE -->|复查未通过| RECOVER
     AUTHORIZE -->|CLI / Web| EXECUTE[execute：调用官方或扩展工具]
@@ -63,7 +65,8 @@ flowchart TD
     PREPARE -->|本机| EXECUTE
     PREPARE -->|Benchmark| WAITTOOL
     OBSERVE -->|这是回查结果| VERIFY[verify_readback：比较写入结果和回查记录]
-    VERIFY -->|一致，生成回执| WAITUSER
+    VERIFY -->|一致| SUMMARY[summarize：根据已核验事实生成回复]
+    SUMMARY -->|正常文本或事实回执兜底| WAITUSER
     VERIFY -->|不一致| STOP[停止并保存证据，不重试写入]
 ```
 
@@ -88,7 +91,7 @@ flowchart TD
 11. 当模型需要用户选择订单或补充换货要求时，返回普通文本。`reply()` 记下文本，状态改为 `waiting_user`。
 12. `wait_user()` 调用 `interrupt()`。图的位置存进本次运行的 SQLite；CLI 显示回复，Web 轮询到消息后显示。这里没有一个不断空转调用模型的后台循环。
 
-你再发一条消息时，`run_user()` 用相同线程 ID 和 `Command(resume=...)` 恢复。`wait_user()` 只在恢复后追加这条新消息，然后回到 `model()`。它不会重新执行第 8 步。
+你再发一条消息时，`run_user()` 用相同线程 ID 和 `Command(resume=...)` 恢复。普通输入、拒绝或修改需求回到 `model()`；对精确方案的明确确认则进入 `confirmed_call → authorize`，直接执行已批准的方案。暂停节点不会重新执行之前的查询。
 
 ## 5. 换货确认与状态修改的子图
 
@@ -102,10 +105,9 @@ flowchart TD
     │
     ├─ 用户明确同意
     │    Command(resume=...) → wait_user → runtime.receive
-    │    Guard 核对确认单；下一次模型请求获得精确批准参数
+    │    Guard 核对确认单；confirmed_call 深拷贝精确参数
     │
-    ├─ 模型：exchange_delivered_order_items(同一组参数)
-    │    validate：参数、身份、订单与确认必须匹配
+    ├─ 程序：构造 tf_confirmed_ 调用（不请求模型重新生成参数）
     │    authorize：再次校验最新状态，消耗一次性确认
     │    execute：实际执行一次写入
     │    observe：保存真实结果、更新已观察证据
@@ -114,13 +116,20 @@ flowchart TD
     │    execute → observe → verify_readback
     │    比较真实回查记录与写入返回记录
     │
-    └─ 一致：生成有来源标记的模拟回执，等待用户
+    └─ 一致：summarize 将已核验结果交给模型组织最终回复
+         该阶段禁止工具调用；模型失败则返回确定的事实回执
          不一致 / 写入报错但数据库已变化：停止，禁止盲目重复写入
 ```
 
 在官方示例换货里，订单状态从 `delivered` 变为 `exchange requested`，并记录换出商品、换入商品、支付方式和差价。它表示模拟系统已经收到换货申请，不表示现实中的快递或退款已经完成。
 
-确认单、补问兜底、写后回执可能由程序生成；普通对话来自模型。`assistant_message` 事件里的 `source` 会区分 `model`、`runtime_confirmation`、`runtime_information_request`、`runtime_verified_receipt`。
+确认单、补问兜底和回复失败时的事实回执由程序生成；写后正常回复来自模型。`assistant_message.source` 中 `runtime_confirmation` 标记程序确认单或已批准调用，`model_postwrite` 标记模型根据已核验结果生成的文字，`runtime_verified_receipt` 标记程序兜底。业务核验成功不代表模型每个字都经过事实验证。
+
+### 为什么确认后直接执行
+
+确认单已经保存工具名、精确参数和写前数据库摘要。用户批准这份方案后，再让模型重新输出同一调用只增加一次不必要的生成机会，可能改错参数、重复询问或耗尽预算。现在由程序构造标准 AssistantMessage/ToolCall，走原有 authorize、execute 或 wait_tool；工具结果仍用同一 ID 入账，模型原生调用协议没有改变。
+
+拒绝不会触发旧方案的执行，也不等于要求取消已经存在的订单。“确认，但是改地址”属于新需求，需要重新理解和生成确认单。即使用户明确批准，数据库在等待期间变化、参数被篡改或权限不满足也会阻止执行。拒绝和改需求仍可以交给模型；执行权不依赖模型再投一次赞成票。
 
 ## 6. 错误为什么回到模型，什么时候停下来等人
 
@@ -156,7 +165,7 @@ flowchart TD
 
 **聊天历史不等于业务数据库，图检查点也不等于整套业务环境备份。** 官方模式的环境是每个运行独立的内存数据库；扩展业务数据库持久保存。模型 API 每次都由本地组织上下文，没有依赖供应商记住窗口。
 
-**当前限制：不支持进程重启后自动恢复旧会话。** 图检查点已经落盘，但 Guard、确认状态及官方环境还在内存里。只有恢复这些组件并核对写入结果后，才能安全开放重启恢复。不能只加载图检查点就重做一个可能已执行的写节点。`graph_state.json` 明确标注 `restart_resume_supported: false`。
+**本版本的持久化 extended 会话支持跨进程恢复。** 每个完成节点的检查点同时保存 Guard、消息、计数与操作编号。恢复原 run_id 后，从原图位置继续；若写入已提交但节点完成未保存，execute 查旧回执，再回读，不重新写入。官方模式、内存会话和旧版缺少完整快照的记录仍不支持。入口与实际中断测试见 [恢复说明](extended_recovery.md)。
 
 ## 8. Benchmark 为什么共用图却不重复执行
 
@@ -174,7 +183,7 @@ flowchart TD
 
 LangGraph：StateGraph、节点调度、条件边、检查点、interrupt、Command、执行事件与图导出。
 
-ToolFlow：Retail 模型提示词、API 传输与协议解析、预算、身份与 Policy 检查、精确确认、错误分类、结果回查、业务存储、Web 鉴权/去重、官方 Benchmark 适配。
+Reliable Retail Service Agent（ToolFlow）：Retail 模型提示词、API 传输与协议解析、预算、身份与 Policy 检查、精确确认、错误分类、结果回查、业务存储、Web 鉴权/去重、官方 Benchmark 适配。
 
 模型提供商：真正执行推理，返回原生工具调用和 usage。LangGraph 不会使错误工具调用自动变正确；这需要模型能力、准确工具说明、合理规则与可用的纠错反馈一起配合。
 

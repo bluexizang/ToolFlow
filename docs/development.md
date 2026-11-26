@@ -8,7 +8,7 @@ Python 要求 3.10+。可通过 TOOLFLOW_PYTHON 设置必须使用的解释器�
 
 当前使用 LangGraph 1.2.22、langgraph-checkpoint-sqlite 3.1.3。图定义在 toolflow/graph.py，状态字段在 toolflow/graph_state.py。CLI、Web 和官方适配器共享同一张图；不得在入口再增加第二套 Agent 决策循环。
 
-SQLite 连接按单次图调用打开并关闭，运行文件保持隔离。interrupt 所在的暂停节点本身不执行数据库写入：授权、实际工具执行与等待结果分别是不同节点。未开放进程重启恢复，不能仅凭图检查点重放业务写入。详细说明见 [LangGraph 导读](langgraph_guide.md)。
+SQLite 连接按单次图调用打开并关闭。interrupt 暂停节点不执行数据库写入。本版本的持久化 extended 会话把 Runtime/Guard 状态与图节点一同检查点保存，可按原 run_id 恢复；业务写入依靠同事务回执去重。详见 [扩展恢复说明](extended_recovery.md)。
 
 ## 离线与真实评测
 
@@ -30,4 +30,4 @@ CI 不配置 API Key、不启动 GPU 模型、不运行收费 Benchmark。真实
 
 Web 只绑定 127.0.0.1，具备固定路由、同源检查、随机本机令牌和会话串行处理。这不是公网多租户鉴权，不应直接公开监听后共享供应商 Key。
 
-源码更改后重启 Python 服务，刷新并新建对话。右侧显示实际环境与 runtime_revision，便于发现旧进程。扩展账号与订单仍持久保存，聊天内存不会自动迁移。
+源码更改后重启 Python 服务并刷新，右侧显示实际环境与 runtime_revision。本版本创建的持久化 extended 会话可恢复原运行；旧版缺少完整快照的对话需新建，不能假装已迁移其内存状态。

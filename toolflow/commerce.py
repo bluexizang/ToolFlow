@@ -41,13 +41,13 @@ EXTENSION_POLICY = """
 ToolFlow extended Retail policy (simulation):
 Public product browsing and account registration do not require authentication.
 Registration requires the user's name, email and complete shipping address.
-Use prepare_registration to obtain a runtime review, then register_account only
-after explicit confirmation. Registration creates a test credit-card payment
+Use prepare_registration to obtain a runtime review. After explicit confirmation
+runtime executes register_account; do not submit it again. Registration creates a test credit-card payment
 method automatically; do not ask for passwords, bank card numbers or API keys.
 A successfully registered new customer becomes this session's authenticated user.
 Purchasing requires authentication, an observed customer profile and catalog
 variants. Use prepare_purchase for the grounded quote. After explicit confirmation
-call place_order with the exact approved arguments. The shipping address is the
+runtime executes place_order with the approved arguments; do not submit it again. The shipping address is the
 profile's current default address. Repeated item IDs represent quantity.
 Prices are USD. This is simulated payment; no real charge or fulfillment occurs.
 Catalog availability is a boolean, not a numeric stock count. Check availability
@@ -268,8 +268,8 @@ class CommerceEnvironment(Environment):
             CommerceTools(official.tools.db),
         )
         self.store_path = store_path.resolve() if store_path is not None else None
-        self.scope = uuid.uuid4().hex
         self.expected_write_hash: str | None = None
+        self.last_replayed_operation: str | None = None
         if store_path is not None:
             store_path.parent.mkdir(parents=True, exist_ok=True)
             with self.connect() as connection:
@@ -304,11 +304,25 @@ class CommerceEnvironment(Environment):
                 ).fetchone()[0]
             self.tools.db = RetailDB.model_validate_json(payload)
 
-    def get_response(self, message: ToolCall) -> ToolMessage:
-        """原子化执行并持久化；重复的调用 ID 返回已保存的回执。"""
+    def get_response(
+        self, message: ToolCall, *, operation_id: str | None = None,
+    ) -> ToolMessage:
+        """同一操作跨连接和重启去重；数据与回执在同一事务提交。
+
+        Parameters
+        ----------
+        message : ToolCall
+            本次工具协议消息，其编号可以与第一次执行时不同。
+        operation_id : str | None
+            已批准业务操作的持久编号；省略时以调用编号兼容底层工具接口。
+        """
         if self.store_path is None:
             return super().get_response(message)
-        key = f"{self.scope}:{message.id}"
+        self.last_replayed_operation = None
+        identity = operation_id if operation_id is not None else message.id
+        if not isinstance(identity, str) or not identity.strip():
+            raise ValueError("operation_id must be nonempty")
+        key = "operation:" + identity
         digest = hashlib.sha256(
             json.dumps(
                 [message.name, message.arguments],
@@ -335,7 +349,11 @@ class CommerceEnvironment(Environment):
                         raise ValueError(
                             "Idempotency key reused with different arguments"
                         )
-                    return ToolMessage.model_validate_json(prior[1])
+                    # 回执内容不变，但关联到当前请求编号，避免消息匹配错误。
+                    self.last_replayed_operation = identity
+                    return ToolMessage.model_validate_json(prior[1]).model_copy(
+                        update={"id": message.id},
+                    )
                 if expected_hash is not None and self.get_db_hash() != expected_hash:
                     return ToolMessage(
                         role="tool",

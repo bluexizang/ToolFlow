@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import re
+import uuid
 from typing import Any
 
 from pydantic import ValidationError
 from tau2.data_model.message import ToolCall, ToolMessage
 from tau2.environment.environment import Environment
 from tau2.environment.toolkit import ToolType
+from .exchange_intent import reduce_exchange_turn
 
 
 class GuardError(ValueError):
@@ -72,6 +74,8 @@ OPTION_ALIASES = {
 PRODUCT_ALIASES = {
     "mechanicalkeyboard": ("键盘", "keyboard"),
     "smartthermostat": ("恒温器", "温控器", "thermostat"),
+    "waterbottle": ("水瓶", "水杯"),
+    "desklamp": ("台灯",),
 }
 
 
@@ -84,6 +88,8 @@ class Proposal:
     arguments: dict[str, Any]
     review: str
     db_hash: str
+    # 同一核对方案及其恢复过程复用此编号；新意图生成新编号。
+    operation_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
 class RetailGuard:
@@ -111,6 +117,7 @@ class RetailGuard:
         self.enhanced_validation = True
         self.failed_identity_inputs: dict[str, int] = {}
         self.identity_needs_input = False
+        self.exchange_intents: dict[str, dict[str, Any]] = {}
 
     def receive(self, text: str) -> bool:
         """仅对紧随其前的运行时核对接受“是”。"""
@@ -125,6 +132,8 @@ class RetailGuard:
         if not accepted:
             self.pending = None
             self.user_texts.append(text)
+            for order in self.orders.values():
+                self.requested_items(order)
         return accepted
 
     def mentioned(self, value: str) -> bool:
@@ -365,6 +374,20 @@ class RetailGuard:
         if order["status"] != "delivered":
             raise GuardError("ORDER_STATE", "Exchange requires a delivered order; inspect its current state.")
         required = self.requested_items(order)
+        scope = self.exchange_intents[args["order_id"]]
+        if scope["uncertain"] or (scope["events"] and not required):
+            raise GuardError(
+                "EXCHANGE_SCOPE_UNCLEAR",
+                "Ask which items the user currently wants to exchange; "
+                "do not revive withdrawn requests or guess a conditional choice.",
+            )
+        withdrawn = set(old_ids) & set(scope["excluded"])
+        if withdrawn:
+            raise GuardError(
+                "WITHDRAWN_EXCHANGE_ITEM",
+                f"These items were removed from the current request: {sorted(withdrawn)}. "
+                "Exclude them unless the user explicitly adds them back.",
+            )
         missing = required - set(old_ids)
         if missing and self.enhanced_validation:
             records = [{"item_id": item["item_id"], "product_id": item["product_id"],
@@ -403,32 +426,20 @@ class RetailGuard:
         return details
 
     def requested_items(self, order: dict[str, Any]) -> set[str]:
-        """从已观察到的多商品失败案例中捕获被遗漏的指名商品。
-
-        支持英文目录名称和小型已记录的双语别名表。
-        含糊的泛指仍需用户澄清。
-        """
-        required: set[str] = set()
-        for text in self.user_texts:
-            compact = normalized(text)
-            if re.search(r"只换|只更换|仅换|only", compact):
-                required.clear()
-            for item in order["items"]:
-                name = item.get("name") or self.products.get(item["product_id"], {}).get("name", "")
-                aliases = (name,) + PRODUCT_ALIASES.get(normalized(name), ())
-                for alias in aliases:
-                    term = normalized(alias)
-                    if not term or term not in compact:
-                        continue
-                    excluded = re.search(
-                        r"(?:不换|不改|保留原|keeporiginal)" + re.escape(term)
-                        + "|" + re.escape(term) + r"(?:不换|不动|不改|暂时不换)", compact,
-                    )
-                    if excluded:
-                        required.discard(item["item_id"])
-                    else:
-                        required.add(item["item_id"])
-        return required
+        """增量更新当前换货范围；后续撤回优先于旧商品提及。"""
+        state = self.exchange_intents.setdefault(order["order_id"], {
+            "included": [], "excluded": [], "uncertain": [],
+            "events": [], "processed_turns": 0,
+        })
+        for index in range(state["processed_turns"], len(self.user_texts)):
+            text = self.user_texts[index]
+            explicit_orders = set(re.findall(r"#[A-Za-z0-9]+", text))
+            if not explicit_orders or order["order_id"] in explicit_orders:
+                reduce_exchange_turn(
+                    state, text, order["items"], PRODUCT_ALIASES, index + 1,
+                )
+        state["processed_turns"] = len(self.user_texts)
+        return set(state["included"])
 
     def observe(self, call: ToolCall, response: ToolMessage) -> None:
         """仅缓存成功的官方结果；失败不作为证据。"""

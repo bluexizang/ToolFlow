@@ -51,6 +51,7 @@ def main() -> int:
     parser.add_argument("--single-line", action="store_true", help="Enter 提交单行；默认 /send 提交整段输入")
     parser.add_argument("--retail-mode", choices=("extended", "official"), default="extended")
     parser.add_argument("--store", type=Path, help="独立扩展数据库路径，仅用于 extended 模式")
+    parser.add_argument("--resume", help="恢复本版本 extended 会话的原 run_id")
     args = parser.parse_args()
     bootstrap()
     from loguru import logger
@@ -100,21 +101,33 @@ def main() -> int:
             summary["store_path"] = str((args.store or ROOT / "state/retail_extended.sqlite3").resolve()) if args.retail_mode == "extended" else None
             print(json.dumps(summary, ensure_ascii=False, indent=2))
             return 0
+        if args.resume:
+            if args.retail_mode != "extended" or args.store is not None:
+                parser.error("--resume 使用原会话数据库，仅支持 extended")
+            runtime = RetailRuntime.resume(ROOT, args.resume)
+            config = runtime.config
+        else:
+            runtime = RetailRuntime(
+                ROOT, config, args.max_model_calls,
+                args.max_total_tokens, retail_mode=args.retail_mode,
+                max_repairs=args.max_repairs,
+                store_path=(args.store or ROOT / "state/retail_extended.sqlite3")
+                if args.retail_mode == "extended" else None,
+            )
         if config.backend == "local":
             from toolflow.local_server import LocalServer
             server = LocalServer(ROOT)
             server.ensure_ready(start=args.start_server, model=config.model)
-        runtime = RetailRuntime(
-            ROOT, config, args.max_model_calls,
-            args.max_total_tokens, retail_mode=args.retail_mode, max_repairs=args.max_repairs,
-            store_path=(args.store or ROOT / "state/retail_extended.sqlite3") if args.retail_mode == "extended" else None,
-        )
         print(f"Run directory: {runtime.output}", flush=True)
         print(f"Model: {config.backend} / {config.model}", flush=True)
         print(f"Retail mode: {args.retail_mode}", flush=True)
         print("/finish 结束，/status 查看预算，/new 新会话。", flush=True)
         print("默认可粘贴多行；单独输入 /send 提交整段消息。确认单可直接用 /confirm 编号。", flush=True)
         print("扩展模式会持久保存模拟账号和订单；官方模式使用每次运行的独立数据。", flush=True)
+        if args.resume:
+            resumed = runtime._get_flow().resume_pending()
+            if resumed is not None:
+                print(f"\nAgent> {resumed.content}", flush=True)
         while True:
             try:
                 content = read_user_input(single_line=args.single_line)

@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from tau2.data_model.message import ToolCall, ToolMessage
 
-RUNTIME_REVISION = "langgraph_v1"
+RUNTIME_REVISION = "langgraph_extended_recovery_v4"
 IDENTITY_QUESTION = "未能核实您的账户。请核对邮箱，或提供您的姓名和邮政编码，以便继续查询。"
 
 
@@ -40,6 +40,11 @@ def classify_guard_error(code: str, detail: str, guard: Any) -> RecoveryDecision
     """
     if guard.needs_identity_input():
         return RecoveryDecision(code, "ask_user", "Identity information is missing after a failed lookup. Ask the user instead of attempting more autonomous repairs.", IDENTITY_QUESTION)
+    if code == "EXCHANGE_SCOPE_UNCLEAR":
+        return RecoveryDecision(
+            code, "ask_user", detail,
+            "请明确本次最终要换哪些商品；已撤回的商品不会自动加回。",
+        )
     identity_errors = {"UNGROUNDED_IDENTITY", "IDENTITY_INPUT_REJECTED", "AUTH_REQUIRED",
                        "AUTH_QUESTION_REQUIRED", "USER_INPUT_REQUIRED"}
     if code in identity_errors and guard.identity_input() is None:

@@ -13,10 +13,11 @@ class FlowState(TypedDict, total=False):
     字段均为普通字典、字符串或数值，可以保存到 SQLite 检查点。
     """
 
-    entry: Literal["receive", "model", "authorize", "observe"]
+    entry: Literal["receive", "model", "confirmed_call", "authorize", "observe"]
     mode: Literal["local", "external", "decision", "execution"]
     user_input: str
     candidate: dict[str, Any] | None
+    call_source: Literal["model", "runtime_confirmation"]
     error: dict[str, str] | None
     route: str
     review: str | None
@@ -26,5 +27,8 @@ class FlowState(TypedDict, total=False):
     before_write: str | None
     write_call: dict[str, Any] | None
     write_result: str | None
+    verified_receipt: str | None
     is_readback: bool
     started_at: float
+    operation_id: str | None
+    runtime_snapshot: dict[str, Any]

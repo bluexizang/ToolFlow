@@ -187,7 +187,7 @@ class LangGraphTests(unittest.TestCase):
         ]
         fixtures += [
             raw_call("prepare_exchange", actions[4].arguments, "preview"),
-            raw_call(actions[4].name, actions[4].arguments, "commit"),
+            raw_text("换货申请已提交，模拟数据库已回查一致。"),
         ]
         with patch.object(
             self.runtime.model,

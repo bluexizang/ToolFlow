@@ -30,6 +30,27 @@ class WebSession:
         self.requests_lock = threading.Lock()
         self.stopping = threading.Event()
 
+    def continue_restored(self) -> None:
+        """恢复原图的待处理节点；等待用户时不发起模型调用。"""
+        flow = self.runtime._get_flow()
+        if not flow.next_nodes or flow.next_nodes == ("wait_user",):
+            return
+        self.lock.acquire()
+        self.busy = True
+
+        def work() -> None:
+            try:
+                flow.resume_pending()
+            except Exception as error:
+                self.error = self.runtime.model.redact(str(error))
+                self.runtime.event("resume_error", {"message": self.error})
+                self.runtime.close("runtime_error")
+            finally:
+                self.busy = False
+                self.lock.release()
+
+        threading.Thread(target=work, daemon=True).start()
+
     def submit(self, content: str, request_id: str) -> dict[str, Any]:
         """后台调用共享 LangGraph；前端只负责提交消息与轮询状态。"""
         with self.requests_lock:
@@ -199,16 +220,30 @@ class DemoHandler(BaseHTTPRequestHandler):
                     if len(self.server.sessions) >= 16:
                         self._json(429, {"error": "最多保留 16 个会话，请先结束旧会话"})
                         return
-                    runtime = RetailRuntime(
-                        self.server.project_root, self.server.configs[backend],
-                        self.server.max_model_calls, self.server.max_total_tokens,
-                        retail_mode=mode,
-                        store_path=self.server.project_root / "state/retail_extended.sqlite3" if mode == "extended" else None,
-                        output_group="web",
-                        max_repairs=self.server.max_repairs,
-                    )
+                    resume_id = data.get("resume_run_id")
+                    if resume_id:
+                        if mode != "extended":
+                            raise ValueError("仅支持恢复 extended 会话")
+                        if any(s.runtime.state.run_id == resume_id
+                               for s in self.server.sessions.values()):
+                            raise ValueError("该会话已接回，请使用已有窗口")
+                        runtime = RetailRuntime.resume(
+                            self.server.project_root, resume_id,
+                            output_group="web", config=self.server.configs[backend],
+                        )
+                    else:
+                        runtime = RetailRuntime(
+                            self.server.project_root, self.server.configs[backend],
+                            self.server.max_model_calls,
+                            self.server.max_total_tokens, retail_mode=mode,
+                            store_path=self.server.project_root / "state/retail_extended.sqlite3"
+                            if mode == "extended" else None,
+                            output_group="web", max_repairs=self.server.max_repairs,
+                        )
                     session_id = secrets.token_urlsafe(32)
                     self.server.sessions[session_id] = WebSession(runtime)
+                    if resume_id:
+                        self.server.sessions[session_id].continue_restored()
                 self._json(201, {"session_id": session_id, **self.server.sessions[session_id].snapshot()})
                 return
             session_id = self.headers.get("X-Session-ID", "")

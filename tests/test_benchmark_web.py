@@ -159,7 +159,6 @@ class AdapterTests(unittest.TestCase):
                              raw_call("get_user_details", {"user_id": "yusuf_rossi_9620"}, "profile")]
         response_fixtures.extend(raw_call(action.name, action.arguments, f"a{i}") for i, action in enumerate(actions[1:4], 1))
         response_fixtures += [raw_call("prepare_exchange", actions[4].arguments, "preview"),
-                              raw_call(actions[4].name, actions[4].arguments, "commit"),
                               raw_text("The exchange request has been submitted and verified.")]
         initial = self.environment.get_db_hash()
 
@@ -254,10 +253,16 @@ class WebTests(unittest.TestCase):
 
         def factory(*args, **kwargs):
             kwargs["output_group"] = str(Path(self.temp.name) / "web")
+            if kwargs.get("retail_mode") == "extended":
+                kwargs["store_path"] = Path(self.temp.name) / "retail.sqlite3"
             return original(*args, **kwargs)
 
         self.factory = patch("toolflow.web.RetailRuntime", side_effect=factory)
-        self.factory.start()
+        mocked = self.factory.start()
+        mocked.resume.side_effect = lambda project, run_id, **kwargs: original.resume(
+            project, run_id, output_group=str(Path(self.temp.name) / "web"),
+            config=kwargs.get("config"),
+        )
         self.addCleanup(self.factory.stop)
         self.server = DemoServer(ROOT, {"local": ModelConfig()}, 0)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -275,6 +280,30 @@ class WebTests(unittest.TestCase):
         request = Request(self.url + path, data=json.dumps(body).encode() if body is not None else None, headers=headers)
         with urlopen(request, timeout=5) as response:
             return json.load(response)
+
+    def test_extended_http_restores_original_run_and_messages(self) -> None:
+        """服务内存丢失后，恢复接口接回原运行而非创建空白新对话。"""
+        created = self.request("/api/session", {
+            "backend": "local", "retail_mode": "extended",
+        })
+        with patch("toolflow.model.ChatCompletionsModel.complete", return_value=(raw_text("请提供邮箱。"), .01)):
+            self.request("/api/message", {"content": "查询订单"}, created["session_id"])
+            for _ in range(150):
+                snapshot = self.request("/api/session", sid=created["session_id"])
+                if not snapshot["busy"]:
+                    break
+                time.sleep(.02)
+        with self.server.sessions_lock:
+            self.server.sessions.clear()
+        restored = self.request("/api/session", {
+            "backend": "local", "retail_mode": "extended",
+            "resume_run_id": created["run_id"],
+        })
+        self.assertEqual(restored["run_id"], created["run_id"])
+        self.assertEqual(restored["messages"], snapshot["messages"])
+        self.assertEqual(restored["model_calls"], 1)
+        self.assertEqual(restored["status"], "waiting_user")
+        self.assertFalse(restored["busy"])
 
     def test_auth_origin_and_no_arbitrary_file_access(self) -> None:
         """无令牌、跨源请求与任意文件路径均被拒绝。"""
