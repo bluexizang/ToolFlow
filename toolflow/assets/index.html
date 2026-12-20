@@ -1,0 +1,618 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ToolFlow · 电商售后处置工作台</title>
+<style>
+  :root {
+    --bg: #f4f6f9;
+    --surface: #ffffff;
+    --surface-2: #f8fafc;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #64748b;
+    --primary: #2563eb;
+    --primary-hover: #1d4ed8;
+    --l0-bg: #ecfdf5; --l0-fg: #047857; --l0-bd: #a7f3d0;
+    --l1-bg: #eff6ff; --l1-fg: #1d4ed8; --l1-bd: #bfdbfe;
+    --l2-bg: #fef2f2; --l2-fg: #b91c1c; --l2-bd: #fecaca;
+    --warn-bg: #fffbeb; --warn-fg: #b45309; --warn-bd: #fde68a;
+    --radius: 10px;
+    --shadow: 0 1px 2px rgba(15, 23, 42, .05);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; display: flex; flex-direction: column;
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg); color: var(--text);
+  }
+  header {
+    background: var(--surface); border-bottom: 1px solid var(--border);
+    padding: 10px 18px; display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  }
+  .brand { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+  .brand span.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--primary); display: inline-block; }
+  .kpis { display: flex; gap: 10px; margin-left: auto; flex-wrap: wrap; align-items: center; }
+  .kpi {
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 4px 10px; font-size: 12px; color: var(--muted); display: flex; gap: 5px; align-items: baseline;
+  }
+  .kpi b { color: var(--text); font-size: 13px; }
+  .kpi.danger b { color: var(--l2-fg); }
+  .actions-bar { display: flex; gap: 8px; }
+  button, .btn {
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    padding: 6px 12px; border-radius: 7px; font-size: 12px; font-weight: 500; cursor: pointer;
+    transition: background .15s, border-color .15s;
+  }
+  button:hover { background: var(--surface-2); border-color: #cbd5e1; }
+  button.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
+  button.primary:hover { background: var(--primary-hover); }
+  button.danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+  button.danger:hover { background: #b91c1c; }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  main {
+    flex: 1; min-height: 0; display: grid;
+    grid-template-columns: 290px 1fr 410px;
+    gap: 12px; padding: 12px;
+  }
+  @media (max-width: 1120px) {
+    body { height: auto; }
+    main { grid-template-columns: 1fr; }
+  }
+  .panel {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    box-shadow: var(--shadow); display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  }
+  .panel-head {
+    padding: 10px 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 600;
+  }
+  .panel-body { flex: 1; overflow-y: auto; padding: 12px; }
+  .filters { padding: 10px 12px; border-bottom: 1px solid var(--border); display: grid; gap: 8px; }
+  input, select, textarea {
+    width: 100%; border: 1px solid var(--border); border-radius: 7px; padding: 6px 9px;
+    font: inherit; background: var(--surface); color: var(--text);
+  }
+  input:focus, select:focus, textarea:focus { outline: 2px solid #bfdbfe; border-color: var(--primary); }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .ticket-item {
+    padding: 10px 12px; border: 1px solid transparent; border-radius: 8px;
+    margin-bottom: 6px; cursor: pointer; background: var(--surface-2);
+  }
+  .ticket-item:hover { border-color: #cbd5e1; }
+  .ticket-item.active { background: #eff6ff; border-color: #93c5fd; }
+  .ticket-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 4px; }
+  .ticket-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 3px; }
+  .ticket-meta { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; }
+  .badge {
+    display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid transparent;
+  }
+  .badge.L0 { background: var(--l0-bg); color: var(--l0-fg); border-color: var(--l0-bd); }
+  .badge.L1 { background: var(--l1-bg); color: var(--l1-fg); border-color: var(--l1-bd); }
+  .badge.L2 { background: var(--l2-bg); color: var(--l2-fg); border-color: var(--l2-bd); }
+  .badge.status { background: #f1f5f9; color: #334155; border-color: var(--border); }
+  .badge.needs_reconciliation { background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-bd); }
+  .msg {
+    padding: 9px 12px; border-radius: 9px; margin-bottom: 9px; max-width: 92%;
+    border: 1px solid var(--border);
+  }
+  .msg.customer { background: #f8fafc; margin-right: auto; }
+  .msg.agent { background: #eff6ff; border-color: #bfdbfe; margin-left: auto; }
+  .msg.system { background: #f1f5f9; color: #475569; font-size: 12px; max-width: 100%; }
+  .msg-role { font-size: 11px; color: var(--muted); margin-bottom: 3px; display: flex; justify-content: space-between; }
+  .composer { border-top: 1px solid var(--border); padding: 10px 12px; display: grid; gap: 8px; background: var(--surface-2); }
+  .section { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; background: var(--surface-2); }
+  .section h4 { margin: 0 0 8px; font-size: 12px; color: var(--muted); font-weight: 600; display: flex; justify-content: space-between; }
+  .progress { height: 7px; border-radius: 99px; background: #e2e8f0; overflow: hidden; margin: 6px 0; }
+  .progress > div { height: 100%; background: var(--primary); }
+  .item-row {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 7px;
+    padding: 8px; margin-bottom: 6px; display: grid; gap: 6px;
+  }
+  .money-box {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0;
+  }
+  .money-card { background: var(--surface); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; }
+  .money-card small { color: var(--muted); display: block; font-size: 11px; }
+  .money-card b { font-size: 16px; }
+  .money-card.refund b { color: #b91c1c; }
+  .money-card.charge b { color: #047857; }
+  .reason-list { margin: 6px 0 0; padding-left: 16px; font-size: 12px; color: #334155; }
+  .quote { border-left: 3px solid var(--primary); padding: 5px 9px; background: #fff; font-size: 12px; color: #334155; margin-top: 6px; }
+  .audit-line { font-size: 11px; color: var(--muted); border-bottom: 1px dashed var(--border); padding: 5px 0; }
+  .empty { text-align: center; color: var(--muted); padding: 40px 16px; }
+  .toast {
+    position: fixed; right: 18px; bottom: 18px; background: #0f172a; color: #fff;
+    padding: 10px 14px; border-radius: 8px; font-size: 12px; max-width: 420px; z-index: 99;
+    box-shadow: 0 8px 24px rgba(15,23,42,.2); display: none;
+  }
+  .toast.error { background: #991b1b; }
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(15,23,42,.4); display: none;
+    align-items: center; justify-content: center; z-index: 80; padding: 16px;
+  }
+  .modal {
+    background: var(--surface); border-radius: 12px; max-width: 580px; width: 100%;
+    padding: 18px; box-shadow: 0 20px 50px rgba(15,23,42,.25);
+  }
+  .modal h3 { margin: 0 0 10px; font-size: 15px; }
+  pre.report {
+    background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 8px;
+    font-size: 12px; overflow-x: auto; margin: 10px 0 0;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="dot"></span>ToolFlow 售后处置工作台 <span id="llmTag" class="badge status">加载中</span></div>
+  <div class="kpis">
+    <div class="kpi">待处理 <b id="kOpen">0</b></div>
+    <div class="kpi danger">L2 待复核 <b id="kL2">0</b></div>
+    <div class="kpi">已解决 <b id="kResolved">0</b></div>
+    <div class="kpi">累计退款 <b id="kRefund">¥0.00</b></div>
+    <div class="kpi">并发拦截 <b id="kConflict">0</b></div>
+    <div class="kpi">幂等重放 <b id="kReplay">0</b></div>
+  </div>
+  <div class="actions-bar">
+    <button id="btnImport">导入 CSV</button>
+    <button id="btnLedger">退款账本</button>
+    <button id="btnStress" class="primary">并发压测</button>
+  </div>
+</header>
+
+<main>
+  <section class="panel">
+    <div class="panel-head"><span>售后工单队列</span><button id="btnRefresh">刷新</button></div>
+    <div class="filters">
+      <input id="filterQuery" placeholder="搜索工单号 / 订单号 / 客户 / 主题" />
+      <div class="row">
+        <select id="filterStatus">
+          <option value="all">全部状态</option>
+          <option value="proposed">待批准</option>
+          <option value="open">待生成草案</option>
+          <option value="needs_reconciliation">待核对</option>
+          <option value="resolved">已解决</option>
+          <option value="rejected">已驳回</option>
+        </select>
+        <select id="filterRisk">
+          <option value="all">全部风险</option>
+          <option value="L2">L2 主管复核</option>
+          <option value="L1">L1 一键确认</option>
+          <option value="L0">L0 低风险</option>
+        </select>
+      </div>
+    </div>
+    <div class="panel-body" id="ticketList"></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <span id="midTitle">客户对话与证据</span>
+      <div class="row">
+        <button id="btnDraft" disabled>重新生成草案</button>
+      </div>
+    </div>
+    <div class="panel-body" id="messagePane"><div class="empty">从左侧选择一张售后工单</div></div>
+    <div class="composer">
+      <div class="row">
+        <select id="msgRole" style="width: 110px">
+          <option value="customer">模拟客户</option>
+          <option value="agent">客服备注</option>
+        </select>
+        <input id="msgInput" placeholder="追加消息（客户新消息会自动令未执行的旧方案失效）" />
+        <button id="btnSendMsg" class="primary" disabled>发送</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head"><span>订单真相与处置方案卡</span><span id="versionBadge" class="badge status">-</span></div>
+    <div class="panel-body" id="rightPane"><div class="empty">未选择工单</div></div>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<div id="modal" class="modal-backdrop">
+  <div class="modal">
+    <h3 id="modalTitle"></h3>
+    <div id="modalBody"></div>
+    <div class="row" style="justify-content: flex-end; margin-top: 12px;">
+      <button id="modalClose">关闭</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const STATUS_LABEL = {
+    open: "待生成草案", proposed: "待批准", resolved: "已解决",
+    rejected: "已驳回", needs_reconciliation: "待核对",
+    pending_shipment: "待发货", shipped: "已发货", delivered: "已签收",
+    cancelled: "已取消", return_requested: "退货处理中", exchanged: "已换货"
+  };
+  const ACTION_LABEL = {
+    return_refund: "退货退款", exchange_items: "换货（原子扣库存）",
+    cancel_order: "取消订单（未发货）", modify_address: "修改地址（未发货）"
+  };
+
+  let token = "";
+  let allSkus = [];
+  let activeTicketId = null;
+  let activeDetail = null;
+
+  const $ = (id) => document.getElementById(id);
+  const fmt = (cents) => `¥${(Number(cents || 0) / 100).toFixed(2)}`;
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+  ));
+
+  function toast(msg, isError = false) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.className = "toast" + (isError ? " error" : "");
+    el.style.display = "block";
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => { el.style.display = "none"; }, 3600);
+  }
+
+  async function api(url, opts = {}) {
+    const headers = { "X-ToolFlow-Token": token, ...(opts.headers || {}) };
+    if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+    const res = await fetch(url, { ...opts, headers });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  function showModal(title, html) {
+    $("modalTitle").textContent = title;
+    $("modalBody").innerHTML = html;
+    $("modal").style.display = "flex";
+  }
+
+  async function refreshDashboard() {
+    const d = await api("/api/dashboard");
+    $("kOpen").textContent = d.open + d.proposed;
+    $("kL2").textContent = d.l2_pending;
+    $("kResolved").textContent = d.resolved;
+    $("kRefund").textContent = fmt(d.total_refund_cents);
+    $("kConflict").textContent = d.conflicts_blocked;
+    $("kReplay").textContent = d.idempotent_replays;
+  }
+
+  async function refreshTickets() {
+    const q = new URLSearchParams();
+    if ($("filterStatus").value !== "all") q.set("status", $("filterStatus").value);
+    if ($("filterRisk").value !== "all") q.set("risk_level", $("filterRisk").value);
+    if ($("filterQuery").value.trim()) q.set("q", $("filterQuery").value.trim());
+    const data = await api("/api/tickets?" + q.toString());
+    const box = $("ticketList");
+    if (!data.tickets.length) {
+      box.innerHTML = '<div class="empty">暂无匹配工单</div>';
+      return;
+    }
+    box.innerHTML = data.tickets.map((t) => {
+      const active = t.ticket_id === activeTicketId ? "active" : "";
+      const risk = t.risk_level ? `<span class="badge ${esc(t.risk_level)}">${esc(t.risk_level)}</span>` : "";
+      const amt = t.computed_refund_cents > 0 ? `退 ${fmt(t.computed_refund_cents)}`
+                : t.computed_charge_cents > 0 ? `补 ${fmt(t.computed_charge_cents)}` : "";
+      return `
+        <div class="ticket-item ${active}" data-id="${esc(t.ticket_id)}">
+          <div class="ticket-top">
+            <span class="badge status ${esc(t.status)}">${esc(STATUS_LABEL[t.status] || t.status)}</span>
+            ${risk}
+          </div>
+          <div class="ticket-title">${esc(t.subject)}</div>
+          <div class="ticket-meta">
+            <span>${esc(t.order_id)} · ${esc(t.customer_name)}</span>
+            <b>${esc(amt)}</b>
+          </div>
+        </div>`;
+    }).join("");
+    box.querySelectorAll(".ticket-item").forEach((el) => {
+      el.onclick = () => selectTicket(el.dataset.id);
+    });
+  }
+
+  async function selectTicket(id) {
+    activeTicketId = id;
+    activeDetail = await api(`/api/tickets/${encodeURIComponent(id)}`);
+    renderDetail();
+    refreshTickets();
+  }
+
+  function renderDetail() {
+    const d = activeDetail;
+    if (!d) return;
+    const { ticket, order, messages, active_proposal: p, audits } = d;
+    $("midTitle").textContent = `${ticket.ticket_id} · ${ticket.subject}`;
+    $("btnDraft").disabled = ticket.status === "resolved" || ticket.status === "needs_reconciliation";
+    $("btnSendMsg").disabled = false;
+    $("versionBadge").textContent = `${STATUS_LABEL[order.status] || order.status} · v${order.version}`;
+
+    const msgHtml = messages.map((m) => `
+      <div class="msg ${esc(m.role)}">
+        <div class="msg-role">
+          <span>${m.role === "customer" ? "客户" : m.role === "agent" ? "客服" : "系统"}</span>
+          <span>${esc(m.created_at.slice(11, 19))}</span>
+        </div>
+        <div>${esc(m.content)}</div>
+      </div>`).join("");
+    const auditHtml = audits.slice(0, 8).map((a) => `
+      <div class="audit-line">${esc(a.created_at.slice(11, 19))} · <b>${esc(a.event_type)}</b> · ${esc(a.actor)}</div>`).join("");
+    $("messagePane").innerHTML = msgHtml + `<div class="section" style="margin-top:14px"><h4>最近审计事件（只追加）</h4>${auditHtml || '<div class="muted">无</div>'}</div>`;
+
+    const pct = order.paid_amount_cents > 0 ? Math.min(100, Math.round(order.refunded_cents * 100 / order.paid_amount_cents)) : 0;
+    const addr = order.shipping_address;
+    const addrLine = `${addr.province}${addr.city}${addr.detail}（${addr.recipient} ${addr.phone}）`;
+    const curAction = p ? p.params.action : (order.status === "pending_shipment" ? "cancel_order" : "return_refund");
+    const curItems = p ? p.params.items : [];
+    const curAddr = (p && p.params.new_address) ? p.params.new_address : addr;
+    const closed = ticket.status === "resolved" || ticket.status === "needs_reconciliation";
+
+    const itemsEditor = order.items.map((item) => {
+      const found = curItems.find((x) => x.order_item_id === item.id);
+      const left = item.qty - item.returned_qty;
+      const skuOpts = allSkus.filter((s) => s.sku_id !== item.sku_id).map((s) =>
+        `<option value="${esc(s.sku_id)}" ${found && found.new_sku_id === s.sku_id ? "selected" : ""}>${esc(s.product_name)} / ${esc(s.variant_label)}（${fmt(s.unit_price_cents)}，剩 ${s.available_qty}）</option>`
+      ).join("");
+      return `
+        <div class="item-row" data-item-id="${item.id}">
+          <div class="row" style="justify-content:space-between">
+            <label class="row" style="gap:6px;cursor:pointer">
+              <input type="checkbox" class="it-check" style="width:auto" ${found ? "checked" : ""} ${left <= 0 || closed ? "disabled" : ""} />
+              <b>${esc(item.product_name)}</b> <span style="color:var(--muted)">${esc(item.variant_label)}</span>
+            </label>
+            <span>${fmt(item.unit_price_cents)} · 可退 ${left}/${item.qty}</span>
+          </div>
+          <div class="row">
+            <label style="width:90px">数量
+              <input type="number" class="it-qty" min="1" max="${Math.max(1, left)}" value="${found ? found.qty : 1}" ${closed ? "disabled" : ""} />
+            </label>
+            <label class="it-sku-wrap" style="flex:1">换货目标 SKU
+              <select class="it-sku" ${closed ? "disabled" : ""}><option value="">-- 选择 SKU --</option>${skuOpts}</select>
+            </label>
+          </div>
+        </div>`;
+    }).join("");
+
+    const summaryCard = p ? `
+      <div class="section" style="background:#fff">
+        <h4><span>当前方案 · ${esc(p.proposal_id)}</span><span class="badge ${esc(p.risk_level)}">${esc(p.risk_level)}</span></h4>
+        <div class="money-box">
+          <div class="money-card refund"><small>应退金额（程序精算）</small><b>${fmt(p.computed_refund_cents)}</b></div>
+          <div class="money-card charge"><small>待补差价（程序精算）</small><b>${fmt(p.computed_charge_cents)}</b></div>
+        </div>
+        <div style="font-size:11px;color:var(--muted)">绑定版本 v${p.expected_order_version} · 指纹 ${esc(p.params_hash.slice(0, 12))} · 来源 ${esc(p.source)}</div>
+        <ul class="reason-list">${p.reasons.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
+        ${p.evidence_quote ? `<div class="quote">原话依据：${esc(p.evidence_quote)}</div>` : ""}
+        ${ticket.status === "proposed" ? `
+          <div class="row" style="margin-top:10px">
+            ${p.risk_level === "L2"
+              ? `<button id="btnApprove" class="danger" style="flex:1">主管复核并批准执行</button>`
+              : `<button id="btnApprove" class="primary" style="flex:1">一键批准执行</button>`}
+            <button id="btnReject">驳回</button>
+          </div>` : ""}
+      </div>` : `<div class="section">当前无有效待执行方案，请点击“重新生成草案”或在下方手工配置。</div>`;
+
+    $("rightPane").innerHTML = `
+      <div class="section">
+        <h4><span>订单 ${esc(order.order_id)}</span><span>实付 ${fmt(order.paid_amount_cents)}</span></h4>
+        <div class="progress"><div style="width:${pct}%"></div></div>
+        <div style="font-size:12px;display:flex;justify-content:space-between;color:var(--muted)">
+          <span>已退 ${fmt(order.refunded_cents)}</span>
+          <b>剩余可退 ${fmt(order.remaining_refundable_cents)}</b>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-top:6px">地址：${esc(addrLine)}</div>
+        ${ticket.last_error ? `<div class="quote" style="border-color:#dc2626;background:#fef2f2;color:#991b1b">${esc(ticket.last_error)}</div>` : ""}
+      </div>
+      ${summaryCard}
+      <div class="section">
+        <h4>配置/修改处置草案</h4>
+        <label>售后动作
+          <select id="draftAction" ${closed ? "disabled" : ""}>
+            ${Object.entries(ACTION_LABEL).map(([k, v]) => `<option value="${k}" ${curAction === k ? "selected" : ""}>${v}</option>`).join("")}
+          </select>
+        </label>
+        <div id="itemsWrap" style="margin-top:8px">${itemsEditor}</div>
+        <label id="refundOnlyWrap" class="row" style="margin-top:6px;cursor:pointer">
+          <input type="checkbox" id="draftRefundOnly" style="width:auto" ${p && p.params.refund_only ? "checked" : ""} ${closed ? "disabled" : ""} />
+          <span>仅退款不退货（自动升为 L2 主管复核）</span>
+        </label>
+        <div id="addrWrap" style="display:none;margin-top:8px;gap:6px">
+          <div class="row"><input id="adName" placeholder="收件人" value="${esc(curAddr.recipient)}" /><input id="adPhone" placeholder="电话" value="${esc(curAddr.phone)}" /></div>
+          <div class="row" style="margin-top:6px"><input id="adProv" placeholder="省" value="${esc(curAddr.province)}" /><input id="adCity" placeholder="市/区" value="${esc(curAddr.city)}" /></div>
+          <input id="adDetail" style="margin-top:6px" placeholder="详细地址" value="${esc(curAddr.detail)}" />
+        </div>
+        <input id="draftReason" style="margin-top:8px" placeholder="处置备注 / 原因" value="${esc(p ? p.params.reason : "")}" ${closed ? "disabled" : ""} />
+        <div class="row" style="margin-top:8px">
+          <button id="btnSaveProposal" class="primary" style="flex:1" ${closed ? "disabled" : ""}>精算并保存新方案</button>
+        </div>
+      </div>`;
+
+    const toggleEditor = () => {
+      const a = $("draftAction").value;
+      $("itemsWrap").style.display = (a === "return_refund" || a === "exchange_items") ? "block" : "none";
+      $("refundOnlyWrap").style.display = a === "return_refund" ? "flex" : "none";
+      $("addrWrap").style.display = a === "modify_address" ? "block" : "none";
+      document.querySelectorAll(".it-sku-wrap").forEach((el) => {
+        el.style.display = a === "exchange_items" ? "block" : "none";
+      });
+    };
+    $("draftAction").onchange = toggleEditor;
+    toggleEditor();
+
+    $("btnSaveProposal").onclick = async () => {
+      const action = $("draftAction").value;
+      const items = [];
+      if (action === "return_refund" || action === "exchange_items") {
+        document.querySelectorAll(".item-row").forEach((row) => {
+          if (!row.querySelector(".it-check").checked) return;
+          items.push({
+            order_item_id: Number(row.dataset.itemId),
+            qty: Number(row.querySelector(".it-qty").value),
+            new_sku_id: action === "exchange_items" ? (row.querySelector(".it-sku").value || null) : null,
+          });
+        });
+      }
+      const new_address = action === "modify_address" ? {
+        recipient: $("adName").value, phone: $("adPhone").value,
+        province: $("adProv").value, city: $("adCity").value, detail: $("adDetail").value,
+      } : null;
+      try {
+        activeDetail = await api(`/api/tickets/${encodeURIComponent(ticket.ticket_id)}/proposals`, {
+          method: "POST",
+          body: JSON.stringify({
+            action, items, new_address,
+            refund_only: action === "return_refund" && $("draftRefundOnly").checked,
+            reason: $("draftReason").value,
+            evidence_quote: p ? p.evidence_quote : "",
+            source: "manual",
+          }),
+        });
+        toast("方案已由服务端重新精算并绑定最新订单版本");
+        renderDetail(); refreshTickets(); refreshDashboard();
+      } catch (e) { toast(e.message, true); }
+    };
+
+    const approveBtn = $("btnApprove");
+    if (approveBtn && p) {
+      approveBtn.onclick = async () => {
+        approveBtn.disabled = true;
+        try {
+          const idemKey = `ui:${p.proposal_id}`;
+          const res = await api(`/api/tickets/${encodeURIComponent(ticket.ticket_id)}/execute`, {
+            method: "POST",
+            body: JSON.stringify({
+              proposal_id: p.proposal_id,
+              idempotency_key: idemKey,
+              expected_params_hash: p.params_hash,
+              supervisor_approved: p.risk_level === "L2",
+            }),
+          });
+          toast(`执行成功并回读核验通过（v${res.new_order_version}）`);
+          await selectTicket(ticket.ticket_id);
+          await refreshDashboard();
+          allSkus = (await api("/api/skus")).skus;
+        } catch (e) {
+          toast(e.message, true);
+          approveBtn.disabled = false;
+        }
+      };
+    }
+
+    const rejectBtn = $("btnReject");
+    if (rejectBtn && p) {
+      rejectBtn.onclick = async () => {
+        const note = prompt("填写驳回原因（可选）：") ?? "";
+        try {
+          activeDetail = await api(`/api/tickets/${encodeURIComponent(ticket.ticket_id)}/reject`, {
+            method: "POST",
+            body: JSON.stringify({ proposal_id: p.proposal_id, note }),
+          });
+          toast("方案已驳回");
+          renderDetail(); refreshTickets(); refreshDashboard();
+        } catch (e) { toast(e.message, true); }
+      };
+    }
+  }
+
+  $("btnRefresh").onclick = () => { refreshTickets(); refreshDashboard(); };
+  $("filterStatus").onchange = refreshTickets;
+  $("filterRisk").onchange = refreshTickets;
+  $("filterQuery").oninput = refreshTickets;
+
+  $("btnDraft").onclick = async () => {
+    if (!activeTicketId) return;
+    $("btnDraft").disabled = true;
+    try {
+      activeDetail = await api(`/api/tickets/${encodeURIComponent(activeTicketId)}/draft`, { method: "POST", body: "{}" });
+      toast("已生成并精算新方案草案");
+      renderDetail(); refreshTickets(); refreshDashboard();
+    } catch (e) { toast(e.message, true); }
+    finally { $("btnDraft").disabled = false; }
+  };
+
+  $("btnSendMsg").onclick = async () => {
+    if (!activeTicketId) return;
+    const content = $("msgInput").value.trim();
+    if (!content) return;
+    try {
+      activeDetail = await api(`/api/tickets/${encodeURIComponent(activeTicketId)}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ role: $("msgRole").value, content }),
+      });
+      $("msgInput").value = "";
+      toast($("msgRole").value === "customer" ? "客户消息已入账（旧待批方案已自动失效）" : "备注已记录");
+      renderDetail(); refreshTickets(); refreshDashboard();
+    } catch (e) { toast(e.message, true); }
+  };
+
+  $("btnImport").onclick = () => {
+    showModal("批量导入售后工单（CSV）", `
+      <p style="margin:0 0 8px;color:var(--muted)">必需列：<code>order_id,subject,customer_message</code></p>
+      <textarea id="csvInput" rows="7">order_id,subject,customer_message
+ORD-20261206,红轴换青轴,想把机械键盘换成青轴白色无背光</textarea>
+      <button id="runImport" class="primary" style="margin-top:8px">开始导入</button>
+      <div id="importRes"></div>`);
+    $("runImport").onclick = async () => {
+      try {
+        const res = await api("/api/tickets/import", { method: "POST", body: JSON.stringify({ csv: $("csvInput").value }) });
+        $("importRes").innerHTML = `<pre class="report">${esc(JSON.stringify(res, null, 2))}</pre>`;
+        refreshTickets(); refreshDashboard();
+      } catch (e) { toast(e.message, true); }
+    };
+  };
+
+  $("btnLedger").onclick = async () => {
+    const data = await api("/api/ledger");
+    const rows = data.ledger.map((l) => `
+      <tr>
+        <td style="padding:5px">${esc(l.ledger_id)}</td>
+        <td style="padding:5px">${esc(l.order_id)}</td>
+        <td style="padding:5px">${l.kind === "refund" ? "退款" : "补差"}</td>
+        <td style="padding:5px"><b>${fmt(l.amount_cents)}</b></td>
+        <td style="padding:5px">${esc(l.status)}</td>
+      </tr>`).join("");
+    showModal("退款与补差账本", rows
+      ? `<table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="border-bottom:1px solid #e2e8f0;text-align:left"><th style="padding:5px">流水号</th><th style="padding:5px">订单</th><th style="padding:5px">类型</th><th style="padding:5px">金额</th><th style="padding:5px">状态</th></tr></thead><tbody>${rows}</tbody></table>`
+      : '<div class="empty">暂无账本记录，批准任意退款或换货单后自动入账</div>');
+  };
+
+  $("btnStress").onclick = () => {
+    showModal("一键真并发压测（独立临时库）", `
+      <p style="margin:0 0 10px;color:var(--muted)">同时验证：① 40 线程抢 8 件库存换货 → 0 超卖；② 40 线程并发退同一订单 → 仅 1 单成功、0 超退。</p>
+      <button id="runStress" class="primary">立即开始压测</button>
+      <div id="stressRes"></div>`);
+    $("runStress").onclick = async () => {
+      $("runStress").disabled = true;
+      $("stressRes").innerHTML = '<p style="color:var(--muted)">正在执行并发抢占与账本校验……</p>';
+      try {
+        const res = await api("/api/stress-test", { method: "POST", body: JSON.stringify({ concurrency: 40, stock: 8 }) });
+        $("stressRes").innerHTML = `<pre class="report">${esc(JSON.stringify(res, null, 2))}</pre>`;
+      } catch (e) { toast(e.message, true); }
+      finally { $("runStress").disabled = false; }
+    };
+  };
+
+  $("modalClose").onclick = () => { $("modal").style.display = "none"; };
+
+  (async () => {
+    try {
+      const boot = await fetch("/api/bootstrap").then((r) => r.json());
+      token = boot.token;
+      $("llmTag").textContent = boot.llm_enabled ? `AI: ${boot.llm_model}` : "离线规则草案模式";
+      allSkus = (await api("/api/skus")).skus;
+      await refreshDashboard();
+      await refreshTickets();
+    } catch (e) {
+      toast("工作台初始化失败：" + e.message, true);
+    }
+  })();
+})();
+</script>
+</body>
+</html>
