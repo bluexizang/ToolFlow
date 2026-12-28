@@ -1,4 +1,4 @@
-# ToolFlow v2 极简直接依赖（无 LangGraph / PyTorch / 上游 tau2 强依赖）。
+# ToolFlow v2.1 本机工作台与离线演练。PostgreSQL 实验依赖另见 requirements-lab.txt。
 pydantic==2.13.3
 httpx==0.28.1
 python-dotenv==1.2.2

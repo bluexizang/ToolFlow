@@ -1,21 +1,38 @@
-# v0 → v2 重构与裁剪说明
+# 版本与迁移
 
-旧版（标签 `v0-legacy-retail-agent`，提交 `d907074`）同时背负了四个互相拉扯的目标：官方 `tau2-bench-verified` 评测、自建模拟电商（注册/购买）、LangGraph 编排框架与聊天演示页面。
+## v2 工作台迁移到 v2.1
 
-## 本次重构做了哪些减法（若无必要勿增实体）
+接入方可单独安装 `toolflow-support`，使用 [接入合约](integration.md)。旧的 `toolflow` 包保留工作台、本机业务引擎及部分兼容导入路径。选择演示库时请区分两个位置。
 
-1. **产品定位收口**：停止做“新商城”（`register_account`、`place_order`），聚焦为面向商家的**电商售后与退换货处置工作台**。
-2. **核心包从 16 个模块精简为 8 个**：移除 `graph.py`（990 行）、`runtime.py`（753 行）、`commerce.py`（单行 JSON blob）、`exchange_intent.py`（正则补丁）、`benchmark.py` 等强绑定 `tau2` 和 LangGraph 的旧代码。
-3. **依赖从 22 个重包精简为 3 个**：仅保留 `pydantic`、`httpx`、`python-dotenv`；去掉 `langgraph`、`litellm`、`pandas`、`gymnasium` 等运行时负担。
-4. **去掉 $O(N^2)$ 写放大**：不再每次事件重写 3 个全量 JSON 并 `fsync`，不再把整库序列化成单行 JSON blob；改用规范化关系表 + WAL + 只追加审计表。
-5. **交互从命令行哈希确认升级为三栏工作台**：保留后端指纹绑定，前端改成结构化处置方案卡 + 一键批准 / 主管复核按钮。
+- 原有 `run_web.py` 和 `run_cli.py` 的默认路径仍为 `state/after_sales.sqlite3`。
+- README 的体验命令显式指定 `state/support_demo.sqlite3`，便于与已有演示数据分开。要配合该工作台使用 CLI，请将 `--db state/support_demo.sqlite3` 放在子命令之前。
 
-## 回退旧版本
+### SQLite 数据
 
-如需查阅旧版实现或对比历史代码：
+首次打开 v2 演示库时，`Store` 会增量添加商品版本、商品编号、上下架状态、库存流水号、工单修订号、处理人、占用数量和回执核对信息，并创建新表及状态视图。需要保留历史版本的环境应先关闭原服务并备份整个库。新旧程序不要同时操作同一库。
 
-```bash
-git checkout v0-legacy-retail-agent
+| 历史数据 | 迁移行为 |
+| --- | --- |
+| 商品和库存 | 保留原数值，以现存数量作为后续库存流水的起点。旧数据没有商品编号，按旧名称分组，用各组最小 SKU 编号作为初始商品编号。遇到同名不同商品要人工核对归属 |
+| 工单与订单 | 保留原业务数据。旧工单初始修订号为 1，默认交由助手处理。订单保留原版本 |
+| 待批方案 | 新指纹增加逐行报价信息。旧指纹不能直接批准，刷新后需按新方案重新确认 |
+| 已有退款回执 | 原数据保留。缺少核对证据的旧回执返回 `LEGACY_RECEIPT`，不补造历史证据或重新交易 |
+| 历史补差流水 | 不将旧记录自动转为新预留。历史履约与补差金额需核对，避免重复扣库存或重复收款 |
+| 处理中状态 | `ticket_state` 根据预留和待核对任务推导 `awaiting_payment` 和 `verifying`，工作台与 CLI 使用该视图 |
+
+### CLI 的变化
+
+`approve` 现在必须显式传入 `--expected-params-hash`。先通过 `detail` 查看完整报价、方案号和指纹。`receipt` 要求原工单、方案、操作键和指纹。`recover` 只核对上次中断的已提交操作。
+
+```powershell
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B run_cli.py --db state/support_demo.sqlite3 detail TK-1003
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B run_cli.py --db state/support_demo.sqlite3 recover
 ```
 
-本机未跟踪目录（如 `upstream/`、`.deps/`、`.env`、`state/retail_extended.sqlite3`、`runs/`）未被本次重构删除。
+CSV 导入支持 `order_id,subject,customer_message` 及可选 `ticket_id`。工单号使用 1 到 128 位英文字母、数字、下划线或连字符。导入需要演示库里已有对应订单。新建演练用的历史订单可使用“模拟商品库”中的“用当前规格生成模拟售后工单”。
+
+## 历史版本
+
+- 历史提交 `d907074` 保留原 Retail、LangGraph 与模拟零售聊天实验。原评测分数只适用于对应代码版本和数据。
+- `58d4dfc` 的 v2 工作台采用规范化 SQLite 数据表、手工与模型草案、金额试算以及并发执行测试。v2.1 继续使用这些业务数据，在助手和模拟宿主之间引入独立接入合约。
+- 旧版的 `state/retail_extended.sqlite3`、历史实验输出、上游源代码与模型配置未纳入 v2.1 的 SQLite 迁移。请勿将其他版本的数据库直接当作本工作台演示库。

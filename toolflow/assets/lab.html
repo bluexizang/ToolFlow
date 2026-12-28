@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ToolFlow · 竞态实验室</title>
+<style>
+:root{--ink:#162a42;--dim:#50677d;--line:#dae2eb;--blue:#1a55ba;--success:#087358;--red:#aa3829;--light:#f1f6fb}
+*{box-sizing:border-box}
+body{background:#f3f6fa;color:var(--ink);font:14px/1.65 "Segoe UI","Microsoft YaHei",sans-serif;margin:0;font-variant-numeric:tabular-nums}
+button,input,select,a{color:inherit;font:inherit;border:1px solid #cfdae5;border-radius:7px;padding:7px 13px;background:#fff;max-width:100%;min-width:0}
+button,a{cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:7px}
+button:hover,a:hover{border-color:var(--blue);color:var(--blue)}
+button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{outline:3px solid #99c8ff}
+button:disabled{opacity:.55;cursor:wait}
+button.primary{background:var(--blue);color:white;border-color:var(--blue);font-weight:600}
+button.primary:hover{background:#144595}
+header{background:#fff;border-bottom:1px solid var(--line)}
+.wrap{max-width:1180px;margin:0 auto;padding:0 26px}
+.row,nav{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+header .row{min-height:66px;padding-block:12px}
+#brand{font-size:20px;font-weight:700;letter-spacing:-.6px;display:inline-flex;align-items:center;gap:9px}
+#brand svg{color:var(--blue)}
+header a{margin-left:auto;font-size:13px}
+nav{gap:22px}
+nav button{background:none;border:0;border-radius:0;color:var(--dim);padding:10px 1px;border-bottom:3px solid transparent}
+nav button[aria-pressed=true]{color:var(--blue);border-color:var(--blue);font-weight:600}
+section{padding:27px 0 50px}
+h1,h2,p{margin:0}h1{font-size:25px;letter-spacing:-.3px}h2{font-size:16px}
+p,small,label,.soft{color:var(--dim)}small{font-size:12px}
+.intro{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px;margin-bottom:19px}
+.intro p{margin-top:3px}
+.surface{border:1px solid var(--line);border-radius:12px;background:#fff;overflow:hidden}
+.grid{display:grid;grid-template-columns:minmax(225px,31%) minmax(0,1fr);gap:18px;align-items:start}
+.pad{padding:22px}
+.side{padding:7px}
+.side button{width:100%;border:0;padding:10px 11px;text-align:left;justify-content:flex-start;gap:11px}
+.side button[aria-pressed=true]{background:#eaf2ff;color:#134eab;font-weight:600}
+.side button span:first-child{font:12px ui-monospace,monospace;color:#60758c;flex-shrink:0}
+.side button b{margin-left:auto}
+.meta{color:var(--dim);font-size:12px;margin-bottom:5px}
+.flex{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:12px}
+.rule{margin:20px 0;border:0;border-top:1px solid var(--line)}
+.track{margin:16px 0 0;list-style:none;padding:0}
+.track li{display:flex;align-items:start;gap:13px;position:relative;padding-bottom:21px}
+.track li:last-child{padding-bottom:0}
+.track li:not(:last-child):before{content:"";position:absolute;width:2px;background:#dce6f2;top:26px;bottom:0;left:12px}
+.track i{width:26px;height:26px;flex:none;font:600 12px/26px "Segoe UI",sans-serif;text-align:center;background:var(--light);border-radius:50%;color:#426384}
+.track li:last-child i{background:#def3e9;color:var(--success)}
+.ok{color:var(--success)}.bad{color:var(--red)}
+.tag{padding:3px 10px;border-radius:6px;background:var(--light);font-size:13px}
+.tag.ok{background:#e1f5ed}.tag.bad{background:#fff0eb}
+.blank{background:var(--light);border-radius:9px;padding:18px;margin-top:17px;line-height:1.9;color:#425b73}
+#status{min-height:24px;margin:10px 0}
+.editor{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:14px}
+label{display:flex;flex-direction:column;gap:4px;font-size:13px}
+label input,label select{width:100%;color:var(--ink);font-size:14px}
+form .row{margin-top:18px}
+#notice{margin:10px 0}
+#chooser{min-width:0;max-width:100%}
+.tablewrap{overflow:auto}
+table{width:100%;font-size:13px;border-collapse:collapse}
+th,td{padding:11px 12px;text-align:left;border-bottom:1px solid #e5ebf2;overflow-wrap:anywhere}
+th{background:#f6f9fc;color:var(--dim);font-weight:500}
+td:first-child,td:nth-child(2){white-space:nowrap}
+tr:last-child td{border:0}
+summary{cursor:pointer;color:var(--blue)}
+details{margin-top:17px}
+summary+form{margin-top:15px}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:1px;background:var(--line);margin:16px 0}
+.metrics div{background:#fff;padding:18px}.metrics strong{display:block;font-size:24px}
+#report pre{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--dim)}
+[hidden]{display:none!important}
+@media(max-width:760px){.wrap{padding-inline:14px}.grid{grid-template-columns:1fr}.side{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.side button{gap:6px;font-size:13px}.pad{padding:15px}nav{gap:15px}header .row{gap:6px}#brand{font-size:17px}header a{padding:6px}h1{font-size:22px}}
+@media(max-width:380px){.side{grid-template-columns:1fr}.sub{display:none}}
+@media(max-width:650px){
+.tablewrap table,.tablewrap tbody,.tablewrap tr{display:block}
+.tablewrap thead{display:none}
+.tablewrap tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border-bottom:1px solid var(--line);padding:10px}
+.tablewrap td{border:0;white-space:normal;padding:4px;min-width:0}
+.tablewrap td:nth-child(6){grid-column:1/-1;font-size:12px;color:var(--dim)}
+.tablewrap td:nth-child(4):before{content:"增减 "}
+.tablewrap td:nth-child(5):before{content:"结余 "}
+}
+</style>
+</head>
+<body>
+<header>
+<div class="wrap">
+  <div class="row">
+    <div id="brand"><svg viewBox="0 0 28 28" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h19l-5-5m8 17H6l5 5"/><circle cx="5" cy="8" r="2.5" fill="currentColor"/><circle cx="23" cy="20" r="2.5" fill="currentColor"/></svg>ToolFlow</div>
+    <span class="soft sub"> / 模拟环境</span>
+    <a href="/">返回客服工作台 ↗</a>
+  </div>
+  <nav aria-label="实验类型">
+    <button data-tab="races" aria-pressed="true">竞态演练</button>
+    <button data-tab="load" aria-pressed="false">并发压测</button>
+    <button data-tab="catalog" aria-pressed="false">商品与库存</button>
+  </nav>
+</div>
+</header>
+<main class="wrap">
+  <div role="alert" id="error" class="bad"></div>
+  <section id="races">
+    <div class="intro">
+      <div><h1>竞态演练</h1><p>每次使用独立的 SQLite 临时库。可单独或整组运行，无需模型密钥。</p></div>
+      <button id="runAll" class="primary">运行全部场景</button>
+    </div>
+    <div class="grid">
+      <div class="surface side" id="cases" aria-label="选择场景"></div>
+      <div>
+        <div id="result" class="surface pad" aria-live="polite"></div>
+        <p id="status" role="status"></p>
+      </div>
+    </div>
+  </section>
+  <section id="load" hidden>
+    <div class="intro"><div><h1>并发压测</h1><p>分别模拟多人抢同一规格、多人申请退同一笔款。每组最多 32 个工作线程。</p></div></div>
+    <div class="surface pad">
+      <form id="loadForm">
+        <div class="editor">
+          <label>每组请求数<input id="requests" type="number" value="50" min="1" max="100" required></label>
+          <label>初始库存（件）<input id="stock" type="number" value="10" min="1" max="100" required></label>
+        </div>
+        <div class="row"><button id="runLoad" class="primary">开始压测</button><small>使用全新临时库，不影响客服工作台。</small></div>
+      </form>
+    </div>
+    <div id="report" aria-live="polite"></div>
+  </section>
+  <section id="catalog" hidden>
+    <div class="intro">
+      <div><h1>商品与库存</h1><p>这里修改的是当前工作台的模拟数据。可在另一窗口先生成方案，再回到这里改价、下架或扣减库存。</p></div>
+      <button id="reload">刷新数据</button>
+    </div>
+    <div class="surface pad">
+      <div class="flex"><select id="chooser" aria-label="选择商品"></select><span id="version" class="tag"></span></div>
+      <hr class="rule">
+      <form id="edit">
+        <div class="editor">
+          <label>新单价（元）<input required id="price" type="number" min="0" max="1000000" step="0.01"></label>
+          <label>库存增减（负数模拟抢购）<input required id="delta" type="number" min="-1000000" max="1000000" value="0"></label>
+          <label>销售状态<select id="listed"><option value="1">在售</option><option value="0">下架</option></select></label>
+        </div>
+        <div class="row"><button class="primary" id="apply">提交商品变更</button><small id="balance"></small></div>
+      </form>
+      <p id="notice" role="status"></p>
+      <details id="makeSample"><summary>用当前规格生成模拟售后工单</summary>
+        <form id="sample">
+          <p style="margin-bottom:12px">按已保存的价格构造一笔历史订单。只生成演练数据，不扣减当前库存。</p>
+          <div class="editor">
+            <label>历史订单状态<select name="order_status"><option value="delivered">已签收</option><option value="pending_shipment">待发货</option></select></label>
+            <label>购买数量<input name="qty" type="number" value="1" min="1" max="100" required></label>
+            <label>模拟客户消息<input name="customer_message" maxlength="8000" required placeholder="例如，帮我退货退款"></label>
+          </div>
+          <div class="row"><button id="makeTicket">生成工单</button><a id="openTicket" target="_blank" rel="noopener" hidden></a></div>
+        </form>
+      </details>
+      <details><summary>新增商品规格</summary>
+        <form id="create">
+          <div class="editor">
+            <label>SKU 编号<input name="sku_id" pattern="[A-Za-z0-9_\-]{1,64}" required></label>
+            <label>商品编号（同款共用）<input list="productIds" name="product_id" pattern="[A-Za-z0-9_\-]{1,64}" required></label>
+            <datalist id="productIds"></datalist>
+            <label>商品名<input name="product_name" required maxlength="120"></label>
+            <label>规格描述<input name="variant_label" required maxlength="120"></label>
+            <label>单价（元）<input name="price" type="number" min="0" max="1000000" step="0.01" required></label>
+            <label>初始可用量<input name="available_qty" type="number" min="0" max="1000000" required></label>
+          </div><div class="row"><button>新增规格</button></div>
+        </form>
+      </details>
+    </div>
+    <h2 style="margin:22px 0 10px">最近库存流水</h2>
+    <div class="surface tablewrap"><table>
+      <thead><tr><th>时间</th><th>商品编号</th><th>操作</th><th>增减</th><th>结余</th><th>操作号</th></tr></thead>
+      <tbody id="movements"></tbody>
+    </table></div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const cents = value => Math.round(Number(value) * 100);
+const price = value => (Number(value)/100).toFixed(2);
+let token, cases=[], current, running=false, skus=[], selected;
+const records = new Map();
+async function api(url, data) {
+  const res = await fetch(url, {
+    method: data ? "POST" : "GET",
+    headers: {"Content-Type": "application/json", "X-ToolFlow-Token": token},
+    body: data ? JSON.stringify(data) : undefined,
+  });
+  const body = await res.json();
+  if (!res.ok) throw new Error(body.error || "请求失败");
+  return body;
+}
+function fail(error) { $("error").textContent = error.message; }
+const descriptions = {
+  intent:"客户撤回取消申请后，先前发给模型的请求才返回。旧结果能否覆盖新诉求？",
+  takeover:"人工客服在模型推理途中接管，旧助手还能继续操作吗？",
+  stock:"客户指定了青轴键盘，最后一把被其他人买走。助手会强行改换茶轴吗？",
+  price:"主管看到的差价是 20 元。执行时灰色台灯涨价，还能用原确认发起 40 元补款吗？",
+  ship:"仓库在取消订单前完成发货。能否保留真实的物流状态？",
+  timeout:"退款提交后丢失响应。助手会重新退款，还是查询原来的回执？",
+  restart:"交易已落库，服务中断后没有人再次点击按钮。重启时能找回未核对的回执吗？",
+  deadline:"补差和预留到期恰好同时发生。无论谁先拿到锁，库存会被释放几次？",
+  duplicate:"6 个独立数据库连接同时确认同一笔退款，是否只会生成一条流水？",
+  callbacks:"预留到期后，支付成功的回调又到达了两次，库存和资金如何处理？",
+  hold:"客户在库存预留后改变主意，此时补款到账，如何避免继续换货？",
+  missing:"余额减少但没有对应的库存流水。系统能否发现并阻止重复提交？",
+  readback:"甲尚未核对换货结果，乙又合法扣减了一份库存。甲会被错误地转入人工核对吗？",
+  scope:"客户修改换货规格，另一位客户只问发货时间。助手能否区分咨询和交易？"
+};
+function evidence(e) {
+  if(!e) return "";
+  const ledger=e.ledger.map(l=>(l.kind==="refund"?"退款":"补款")+" ¥"+price(l.amount_cents)+
+    "（"+({succeeded:"已入账",failed:"失效",pending:"待补款"}[l.status]||l.status)+"）");
+  const inventory=e.inventory.map(row=>row.sku_id+"　"+row.before+" → "+row.after+
+    " 件，流水净变动 "+(row.recorded_delta>0?"+":"")+row.recorded_delta+
+    (row.balanced?"":"，余额与流水不符"));
+  const summary=document.createElement("div");
+  summary.className="blank";
+  const heading=document.createElement("b");
+  heading.textContent="数据库核对结果";
+  summary.append(heading);
+  const lines=[
+    "执行回执 "+e.receipts+"　·　幂等重放 "+e.replays+"　·　执行冲突 "+e.conflicts+"　·　待人工核对 "+e.manual_reviews,
+    "账本　"+(ledger.join("、")||"无新增款项"),
+    ...(inventory.length?inventory:["库存　无数量变化"]),
+  ];
+  for(const line of lines){
+    const item=document.createElement("div");
+    item.textContent=line;
+    summary.append(item);
+  }
+  return summary.outerHTML;
+}
+function renderCases() {
+  $("cases").replaceChildren();
+  cases.forEach(({id,name},i)=>{
+    const btn = document.createElement("button"), r = records.get(id);
+    btn.setAttribute("aria-pressed",String(id===current));
+    btn.dataset.case=id;
+    btn.innerHTML=`<span>${String(i+1).padStart(2,"0")}</span>${esc(name)}
+    ${r?`<b class="${r.passed?'ok':'bad'}" aria-label="${r.passed?'通过':'失败'}">${r.passed?'✓':'×'}</b>`:""}`;
+    btn.onclick=()=>{ current=id; renderCases(); };
+    $("cases").append(btn);
+  });
+  const active=cases.find(c=>c.id===current);
+  if(!active) return;
+  const r=records.get(current);
+  $("result").innerHTML=`<div class="flex">
+    <div><div class="meta">SQLite　/　独立场景</div><h2>${esc(active.name)}</h2></div>
+    <button id="single" ${running?'disabled':''}>运行本场景</button></div>
+    <p style="margin-top:16px">${esc(descriptions[current])}</p>
+    ${r?`<hr class="rule"><div class="flex"><b>执行记录</b><span class="tag ${r.passed?'ok':'bad'}">${r.passed?'验证通过':'未通过'}</span></div>
+    <ol class="track">${r.trace.map((step,i)=>`<li><i>${i+1}</i><span>${esc(step)}</span></li>`).join("")}</ol>
+    ${evidence(r.evidence)}
+    ${r.error?`<p class="bad">${esc(r.error)}</p>`:""}`
+    :`<div class="blank">${running?'正在初始化临时库并执行操作…':'运行后可查看各方的操作顺序和数据库核对结果。'}</div>`}`;
+  $("single").onclick=()=>run(current);
+}
+async function run(scenario) {
+  if(running) return;
+  running=true;
+  if(scenario==="all") records.clear(); else records.delete(scenario);
+  $("runAll").disabled=true;
+  $("status").textContent="正在演练…";
+  $("error").textContent="";
+  renderCases();
+  try {
+    const report=await api("/api/lab/run",{scenario});
+    report.scenarios.forEach(r=>records.set(r.id,r));
+    const passed=report.scenarios.filter(r=>r.passed).length;
+    $("status").textContent=`本次通过 ${passed} / ${report.scenarios.length} 个场景。${scenario==="all"?"选择左侧场景可查看详情。":""}`;
+  } catch(error) {fail(error); $("status").textContent="运行中断，请检查服务。";}
+  finally {running=false; $("runAll").disabled=false; renderCases();}
+}
+$("runAll").onclick=()=>run("all");
+$("loadForm").onsubmit=async e=>{
+  e.preventDefault();
+  $("runLoad").disabled=true;
+  $("error").textContent="";
+  $("report").textContent="正在准备临时订单并释放并发请求…";
+  try {
+    const r=await api("/api/stress-test",{concurrency:Number($("requests").value),stock:Number($("stock").value)});
+    const items=[["换货提交",r.exchange_committed],["库存不足",r.exchange_blocked],
+      ["剩余库存",r.final_stock],["实际超卖",r.oversell_count],
+      ["退款提交",r.refund_committed],["退款冲突",r.refund_blocked],["退款合计","¥"+price(r.total_refunded_cents)]];
+    $("report").innerHTML=`<div class="surface metrics">${items.map(([label,value])=>`<div><small>${label}</small><strong>${esc(value)}</strong></div>`).join("")}</div>
+      <div class="surface pad"><h2 class="${r.passed?'ok':'bad'}">${r.passed?'核对通过':'核对未通过，请检查返回明细'}</h2>
+      <p>每组 ${r.concurrency} 个请求，最多 ${r.max_workers} 个线程。系统分别核对库存流水、退回件数、退款账本和成功响应。</p>
+      <details><summary>查看返回明细</summary><pre>${esc(JSON.stringify(r,null,2))}</pre></details></div>`;
+  } catch(error){fail(error);$("report").textContent="请求中断";}
+  finally{$("runLoad").disabled=false;}
+};
+function selectProduct(){
+  selected=skus.find(s=>s.sku_id===$("chooser").value);
+  $("edit").hidden=!selected;
+  $("makeSample").hidden=!selected;
+  $("openTicket").hidden=true;
+  $("version").textContent=selected?`可用 ${selected.available_qty} 件　·　版本 ${selected.version}`:"无商品";
+  $("notice").textContent="";
+  if(!selected) return;
+  $("version").textContent="商品 "+selected.product_id+"　·　"+$("version").textContent;
+  $("price").value=price(selected.unit_price_cents);
+  $("listed").value=String(selected.listed);
+  $("delta").value=0;
+  showBalance();
+}
+function showBalance(){
+  $("balance").textContent=`预计变更后可用 ${selected.available_qty+Number($("delta").value)} 件`;
+}
+$("delta").oninput=showBalance;
+$("chooser").onchange=selectProduct;
+let loadSerial=0;
+async function refresh(id=$("chooser").value){
+  const serial=++loadSerial;
+  const [products,logs]=await Promise.all([api("/api/skus"),api("/api/sandbox/movements")]);
+  if(serial!==loadSerial) return;
+  skus=products.skus;
+  const families=new Map(skus.map(s=>[s.product_id,s.product_name]));
+  $("productIds").replaceChildren(...Array.from(families,([id,name])=>new Option(name,id)));
+  $("create").elements.product_id.oninput=()=>{
+    const f=$("create").elements, name=families.get(f.product_id.value);
+    if(name) f.product_name.value=name;
+  };
+  $("chooser").replaceChildren(...skus.map(s=>new Option(`${s.product_name} / ${s.variant_label} · ${s.sku_id}`,s.sku_id)));
+  if(skus.some(s=>s.sku_id===id)) $("chooser").value=id;
+  selectProduct();
+  const label={reserve:"预留",release:"释放",exchange:"换货",sale:"模拟抢购",restock:"补货"};
+  $("movements").innerHTML=logs.movements.map(row=>`<tr><td>${esc(new Date(row.created_at).toLocaleTimeString())}</td>
+    <td>${esc(row.sku_id)}</td><td>${esc(label[row.reason]||row.reason)}</td><td>${row.delta>0?"+":""}${row.delta}</td>
+    <td>${row.balance}</td><td>${esc(row.operation_id)}</td></tr>`).join("")||'<tr><td colspan="6">尚无库存变动</td></tr>';
+}
+$("reload").onclick=()=>{ $("error").textContent=""; refresh().catch(fail); };
+$("edit").onsubmit=async e=>{
+  e.preventDefault();
+  const before=selected;
+  $("error").textContent="";
+  $("apply").disabled=true;
+  try{
+    const change={expected_version:before.version,event_id:crypto.randomUUID(),stock_delta:Number($("delta").value)};
+    if(cents($("price").value)!==before.unit_price_cents) change.unit_price_cents=cents($("price").value);
+    if(Number($("listed").value)!==before.listed) change.listed=$("listed").value==="1";
+    await api("/api/sandbox/skus/"+encodeURIComponent(before.sku_id), change);
+    await refresh(before.sku_id);
+    $("notice").textContent="变更已提交。可回到客服工作台执行之前的方案，观察冲突处理。";
+  } catch(error){fail(error);}
+  finally{$("apply").disabled=false;}
+};
+let sampleAttempt=null;
+$("sample").onsubmit=async e=>{
+  e.preventDefault();
+  const before=selected;
+  if(!before) return;
+  $("error").textContent="";
+  $("openTicket").hidden=true;
+  $("makeTicket").disabled=true;
+  try{
+    const data=Object.fromEntries(new FormData(e.target));
+    data.qty=Number(data.qty);
+    data.sku_id=before.sku_id;
+    data.expected_version=before.version;
+    const signature=JSON.stringify(data);
+    if(sampleAttempt?.signature!==signature) sampleAttempt={signature,key:crypto.randomUUID()};
+    const result=await api("/api/sandbox/sample",{...data,event_id:sampleAttempt.key});
+    sampleAttempt=null;
+    if(selected?.sku_id===before.sku_id){
+      const link=$("openTicket");
+      link.textContent="打开工单 "+result.ticket_id+" ↗";
+      link.href="/?ticket="+encodeURIComponent(result.ticket_id);
+      link.hidden=false;
+    }
+  }catch(error){fail(error);}
+  finally{$("makeTicket").disabled=false;}
+};
+$("create").onsubmit=async e=>{
+  e.preventDefault();
+  const form=e.target, data=Object.fromEntries(new FormData(form));
+  data.unit_price_cents=cents(data.price); delete data.price;
+  data.available_qty=Number(data.available_qty);
+  $("error").textContent="";
+  try{
+    await api("/api/sandbox/skus",data);
+    await refresh(data.sku_id);
+    form.reset(); form.parentElement.open=false;
+    $("notice").textContent="新规格已加入模拟商品库。";
+  }catch(error){fail(error);}
+};
+function tab(id){
+  if(!["races","load","catalog"].includes(id)) id="races";
+  document.querySelectorAll("section").forEach(s=>s.hidden=s.id!==id);
+  document.querySelectorAll("[data-tab]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.tab===id)));
+  $("error").textContent="";
+  if(id==="catalog") refresh().catch(fail);
+}
+(async()=>{
+  token=(await (await fetch("/api/bootstrap")).json()).token;
+  cases=(await api("/api/lab/scenarios")).scenarios;
+  current=cases[0].id;
+  document.querySelectorAll("[data-tab]").forEach(b=>b.onclick=()=>{location.hash=b.dataset.tab;});
+  window.onhashchange=()=>tab(location.hash.slice(1));
+  renderCases(); tab(location.hash.slice(1));
+})().catch(fail);
+</script>
+</body>
+</html>

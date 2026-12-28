@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import json
+from dataclasses import dataclass
 from typing import Any
 
 from .models import DraftProposal, PolicyConfig, WorkbenchError
@@ -30,7 +30,7 @@ def canonical_hash(payload: Any) -> str:
 
 
 def fmt_cents(cents: int) -> str:
-    return f"¥{cents / 100:.2f}"
+    return f"¥{cents // 100}.{cents % 100:02d}"
 
 
 def evaluate_proposal(
@@ -45,6 +45,7 @@ def evaluate_proposal(
     policy: PolicyConfig,
 ) -> Evaluation:
     """校验售后草案并由程序独立计算退款/补差与 L0/L1/L2 风险等级。"""
+    quote_lines: list[dict[str, Any]] = []
     remaining_cents = order["paid_amount_cents"] - already_refunded_cents
     if remaining_cents < 0:
         raise WorkbenchError(
@@ -68,7 +69,10 @@ def evaluate_proposal(
         reasons.append(why)
 
     if recent_ticket_count >= policy.frequent_ticket_limit:
-        bump(2, f"同客户近期已产生 {recent_ticket_count} 张售后工单，触发频次风控")
+        bump(
+            2,
+            f"同客户近 {policy.frequency_days} 天已产生 {recent_ticket_count} 张售后工单，触发频次风控",
+        )
 
     if draft.action == "modify_address":
         if status != "pending_shipment":
@@ -94,12 +98,15 @@ def evaluate_proposal(
         refund_cents = remaining_cents
         summary.append(f"取消未发货订单，退回剩余实付 {fmt_cents(refund_cents)}")
         if refund_cents > policy.l0_max_cancel_cents:
-            bump(1, f"取消金额 {fmt_cents(refund_cents)} 超过 L0 自动阈值 {fmt_cents(policy.l0_max_cancel_cents)}")
+            bump(
+                1,
+                f"取消金额 {fmt_cents(refund_cents)} 超过 L0 自动阈值 {fmt_cents(policy.l0_max_cancel_cents)}",
+            )
         else:
-            reasons.append("待发货且金额在 L0 阈值内，规则可自动放行")
+            reasons.append("待发货且金额在 L0 阈值内")
 
     elif draft.action == "return_refund":
-        if status not in {"delivered", "return_requested"}:
+        if status not in {"delivered", "return_requested", "exchanged"}:
             raise WorkbenchError(
                 "INVALID_ORDER_STATE",
                 f"当前状态 {status} 不支持退货退款（需已签收）",
@@ -114,8 +121,10 @@ def evaluate_proposal(
             seen.add(entry.order_item_id)
             item = items_by_id.get(entry.order_item_id)
             if item is None:
-                raise WorkbenchError("ITEM_NOT_FOUND", f"订单明细 {entry.order_item_id} 不存在")
-            left = item["qty"] - item["returned_qty"]
+                raise WorkbenchError(
+                    "ITEM_NOT_FOUND", f"订单明细 {entry.order_item_id} 不存在"
+                )
+            left = item["qty"] - item["returned_qty"] - item.get("held_qty", 0)
             if entry.qty > left:
                 raise WorkbenchError(
                     "RETURN_QTY_EXCEEDED",
@@ -140,7 +149,7 @@ def evaluate_proposal(
             bump(1, "常规退货退款，需客服一键确认")
 
     elif draft.action == "exchange_items":
-        if status != "delivered":
+        if status not in {"delivered", "return_requested", "exchanged"}:
             raise WorkbenchError(
                 "INVALID_ORDER_STATE",
                 f"当前状态 {status} 不支持换货（仅已签收可换）",
@@ -157,8 +166,10 @@ def evaluate_proposal(
             seen.add(entry.order_item_id)
             item = items_by_id.get(entry.order_item_id)
             if item is None:
-                raise WorkbenchError("ITEM_NOT_FOUND", f"订单明细 {entry.order_item_id} 不存在")
-            left = item["qty"] - item["returned_qty"]
+                raise WorkbenchError(
+                    "ITEM_NOT_FOUND", f"订单明细 {entry.order_item_id} 不存在"
+                )
+            left = item["qty"] - item["returned_qty"] - item.get("held_qty", 0)
             if entry.qty > left:
                 raise WorkbenchError(
                     "EXCHANGE_QTY_EXCEEDED",
@@ -166,14 +177,37 @@ def evaluate_proposal(
                     status=409,
                 )
             if not entry.new_sku_id:
-                raise WorkbenchError("MISSING_TARGET_SKU", f"请为 {item['product_name']} 选择目标 SKU")
+                raise WorkbenchError(
+                    "MISSING_TARGET_SKU", f"请为 {item['product_name']} 选择目标 SKU"
+                )
             if entry.new_sku_id == item["sku_id"]:
                 raise WorkbenchError("SAME_SKU", "换货目标 SKU 不能与原商品完全相同")
             target = skus.get(entry.new_sku_id)
             if target is None:
-                raise WorkbenchError("SKU_NOT_FOUND", f"目标 SKU {entry.new_sku_id} 不存在")
-            sku_demand[entry.new_sku_id] = sku_demand.get(entry.new_sku_id, 0) + entry.qty
-            line_diff = (target["unit_price_cents"] - item["unit_price_cents"]) * entry.qty
+                raise WorkbenchError(
+                    "SKU_NOT_FOUND", f"目标 SKU {entry.new_sku_id} 不存在"
+                )
+            if (
+                not item.get("product_id")
+                or target.get("product_id") != item["product_id"]
+            ):
+                raise WorkbenchError("WRONG_PRODUCT", "仅支持同款商品换规格", 409)
+            if not target.get("listed", 1):
+                raise WorkbenchError("SKU_UNLISTED", "目标规格已下架，请重新选择", 409)
+            quote_lines.append(
+                {
+                    "item": entry.order_item_id,
+                    "from_price": item["unit_price_cents"],
+                    "to_price": target["unit_price_cents"],
+                    "variant": target["variant_label"],
+                }
+            )
+            sku_demand[entry.new_sku_id] = (
+                sku_demand.get(entry.new_sku_id, 0) + entry.qty
+            )
+            line_diff = (
+                target["unit_price_cents"] - item["unit_price_cents"]
+            ) * entry.qty
             net_diff += line_diff
             diff_text = (
                 f"补差 {fmt_cents(line_diff)}"
@@ -207,17 +241,27 @@ def evaluate_proposal(
                     f"换货退差 {fmt_cents(refund_cents)} 超过剩余可退金额 {fmt_cents(remaining_cents)}",
                     status=409,
                 )
+        elif net_diff > 2_000_000_000:
+            raise WorkbenchError(
+                "CHARGE_LIMIT_EXCEEDED", "补差金额超过模拟支付上限", 409
+            )
         elif net_diff > 0:
             charge_cents = net_diff
         bump(1, "换货涉及库存扣减与差价结算，需人工确认")
 
     if refund_cents >= policy.l2_min_refund_cents and refund_cents > 0:
-        bump(2, f"涉及退款 {fmt_cents(refund_cents)} 达到大额阈值 {fmt_cents(policy.l2_min_refund_cents)}")
+        bump(
+            2,
+            f"涉及退款 {fmt_cents(refund_cents)} 达到大额阈值 {fmt_cents(policy.l2_min_refund_cents)}",
+        )
 
     risk_level = ("L0", "L1", "L2")[level_rank]
     params = {
         "action": draft.action,
-        "items": [item.model_dump() for item in sorted(draft.items, key=lambda x: x.order_item_id)],
+        "items": [
+            item.model_dump()
+            for item in sorted(draft.items, key=lambda x: x.order_item_id)
+        ],
         "new_address": draft.new_address.model_dump() if draft.new_address else None,
         "refund_only": draft.refund_only,
         "reason": draft.reason,
@@ -228,6 +272,9 @@ def evaluate_proposal(
             "order_id": order["order_id"],
             "expected_order_version": order["version"],
             "params": params,
+            "refund_cents": refund_cents,
+            "charge_cents": charge_cents,
+            "quote_lines": sorted(quote_lines, key=lambda line: line["item"]),
         }
     )
     return Evaluation(

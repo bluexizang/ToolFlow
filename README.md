@@ -1,83 +1,90 @@
-# ToolFlow · 电商售后与退换货处置工作台（v2）
+# ToolFlow · 可嵌入的电商客服助手
 
-面向电商客服与售后团队的**高可靠售后处置工作台**。目标很明确：**不从零造新商城，专门帮商家不退错、不算错、并发爆单不出事。**
+ToolFlow 聚焦售后对话里最容易出错的一步。客户确认时看到的商品、金额和订单状态，可能在工具执行前就发生变化。助手负责理解诉求、提出处理方案，在原确认仍有效时调用商家的工具，并核对结果。
 
-> 旧版基于 `tau2-bench-verified` 的模拟零售聊天原型已完整保留在 Git 标签 `v0-legacy-retail-agent`，随时可回退查阅。
+| 入口 | 负责的事 | 使用者 |
+| --- | --- | --- |
+| [客服包 `toolflow_support`](toolflow_support/) | 分析对话、追问、识别撤回、提出方案、处理冲突和回查 | 已有电商系统的开发者 |
+| [本机工作台](toolflow/assets/index.html) | 查看客户消息、手工编辑、接管、模拟批准、查看账本 | 客服与测试人员 |
+| [模拟业务服务](toolflow/sandbox.py) | 提供可变化的商品、订单、库存、补款、发货和数据库状态 | 联调人员 |
+| [竞态实验室](toolflow/lab/) | 在隔离库中重现交错时序，独立核对数据库结果 | 测试与研究人员 |
 
-## 核心能力
+安装 `toolflow-support` 只会得到第一行的代码。商家保留商品管理、库存、资金、订单及身份权限的控制权。仓库中的工作台和模拟后端用于演练，均不包含在客服安装包中。
 
-- **三栏售后处置工作台**：工单队列（按风险与状态筛选）+ 客户多轮对话与证据 + 订单真相与结构化处置方案卡。
-- **确定性精算（整数分记账）**：退款、部分退货、换货补差/退差 100% 由程序计算，拒绝 LLM 算钱与浮点误差。
-- **风险分级（L0 / L1 / L2）**：
-  - **L0 低风险**：未发货改址、阈值内取消（可开启自动执行）。
-  - **L1 中风险**：常规退货、换货，客服一键批准执行。
-  - **L2 高风险**：仅退款、大额退款、低库存临界换货、同客户高频售后，强制主管复核。
-- **高并发与崩溃安全不变量**：
-  - **乐观锁 `orders.version`**：并发双客服改同一单时精确拦截冲突，绝不静默覆盖。
-  - **防超退账本 `refund_ledger`**：事务内聚合校验 `已退 + 处理中 + 本次 <= 实付`。
-  - **原子库存扣减**：`UPDATE ... WHERE available_qty >= ?`，并发抢库存 0 超卖。
-  - **同事务幂等回执**：`idempotency_receipts` 唯一键保证超时重试、连点按钮、进程强杀重启后绝不重复退款。
-  - **独立写后回读**：提交后独立只读连接核验最终状态，不一致立即置为 `needs_reconciliation` 停机告警。
-  - **客户改口保护**：客户发送新消息会自动将未执行的旧方案置为 `superseded`，防止误批。
-- **可选 LLM 结构化草案抽取**：通过 `httpx` 对接任意 OpenAI-compatible 端点，严格校验 JSON 并禁止注入金额字段；未配置时自动以显式标注的 `heuristic_fallback` 模式离线运行。
-- **批量导入与内置压测**：支持 CSV 批量导入工单，并提供一键真并发抢库存/防超退压测。
+## 本机体验
 
-## 快速开始
+在 PowerShell 进入项目目录，使用指定解释器。已安装依赖的环境可直接启动。
 
-安装依赖（仅 3 个轻量包：`pydantic`、`httpx`、`python-dotenv`）：
-
-```bash
-pip install -r requirements.txt
+```powershell
+Set-Location -LiteralPath 'D:\projectsgit\实习项目1'
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B run_web.py --offline --db state/support_demo.sqlite3
 ```
 
-启动工作台（空库自动写入 6 张典型售后演示工单）：
+打开 [客服工作台](http://127.0.0.1:8765/) 或 [竞态实验室](http://127.0.0.1:8765/lab)。首次使用空库时写入 6 张工单和 8 个规格。按 Ctrl+C 停止服务。`--offline` 强制使用本地规则，即使环境中已经配置了模型。
 
-```bash
-python run_web.py
+建议先体验一次**确认后改价**。
+
+1. 在工作台选择 `TK-1003`。客户最后只想把白色台灯换成深空灰，台灯原价 259 元，目标价 279 元，待补 20 元。
+2. 在另一窗口打开“模拟商品库”，选择 `SKU-LMP-GRY`，将价格改为 299 元并提交。
+3. 回到旧页面点击“模拟主管批准”。旧确认会失效，新方案显示补 40 元。核对两处结果，商品库存仍有 2 件，账本没有补款。
+4. 再次确认新方案后，库存预留 1 件，工单进入“待补款”。可以选择模拟到账、模拟到期，或先发一条客户撤回消息再模拟到账。
+5. 希望重演时，可在实验室运行“确认后调价”。也可在商品页用已保存的规格生成一张新的模拟工单，无须重置原库。
+
+**数据隔离**　商品页、工单、模拟发货和支付按钮会修改所选演示库。实验室的预设场景和压测每次使用新库。后两者不接受工作台数据库作为实验目标。
+
+## 接入已有系统
+
+`CustomerServiceAgent` 只调用 [SupportGateway](toolflow_support/agent.py) 中的六个方法。可以直接实现 Python 接口，或使用 [HTTP 适配器](toolflow_support/remote.py)。[接入说明](docs/integration.md) 给出了完整的本机示例、字段约定、确认步骤与错误处理。
+
+```python
+from toolflow_support import CustomerServiceAgent, SupportGateway
+
+
+def analyze(gateway: SupportGateway, ticket_id: str) -> dict:
+    """读取客户最新诉求，返回答复建议或待批方案。"""
+    return CustomerServiceAgent(gateway).plan(ticket_id)
 ```
 
-浏览器打开 `http://127.0.0.1:8765` 即可体验。如需启用 AI 草案抽取，复制 `.env.example` 为 `.env` 并填写端点与密钥。
+`plan` 不提交交易。确认时需要单独提供方案 ID、原方案指纹和稳定的操作键。缺少条件写、执行幂等或回执回查能力时，助手拒绝执行交易。查询超时或响应丢失时，只回查原操作。模型只负责提取诉求，金额、库存、审批和最终写入由商家的业务接口裁定。
 
-### CLI 工具
+构建独立客服包的命令为
 
-```bash
-python run_cli.py dashboard
-python run_cli.py list --risk L2
-python run_cli.py import tickets.csv
-python run_cli.py stress --concurrency 50 --stock 10
+```powershell
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B -m pip wheel . --no-build-isolation --no-deps --wheel-dir outputs/toolflow_lab
 ```
 
-### 运行全部测试（含真并发与子进程强杀恢复）
+## 复现竞态
 
-```bash
-python -X utf8 -m unittest discover -s tests -v
+```powershell
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B run_cli.py races --backend sqlite
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B run_cli.py races --backend postgres --scenario deadline
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B run_cli.py stress --backend postgres --concurrency 50 --stock 10
 ```
 
-## 极简结构
+[14 个场景的触发条件和判据](docs/architecture.md#竞态场景)覆盖客户改口、人工接管、调价、争抢库存、仓库发货、超时回查、重启恢复、重复确认、补款乱序、合法后继写入及库存缺流水。演练结果含事件轨迹和直接查询数据库得到的 `evidence`。故意破坏库存的场景以系统发现异常并暂停处理为通过条件。
 
-```text
-ToolFlow/
-├─ run_web.py              启动三栏工作台
-├─ run_cli.py              CLI：seed / dashboard / list / import / approve / stress
-├─ requirements.txt        3 个直接依赖
-├─ toolflow/
-│  ├─ models.py            领域模型、错误契约与策略配置
-│  ├─ store.py             规范化 SQLite 存储（WAL、外键、CHECK、BEGIN IMMEDIATE）
-│  ├─ policy.py            纯函数精算、业务校验、L0/L1/L2 风险分级、提案指纹
-│  ├─ engine.py            售后事务引擎（乐观锁、账本、原子库存、幂等、回读、压测）
-│  ├─ drafter.py           可选 LLM 结构化草案抽取（httpx + 严格校验）
-│  ├─ seed.py              演示数据与 CSV 导入
-│  ├─ web.py               极薄并发 HTTP API
-│  └─ assets/index.html    无外部 CDN 依赖的三栏工作台前端
-├─ tests/                  规则、真并发、崩溃强杀恢复与 Web API 测试
-└─ docs/
-   ├─ architecture.md      数据模型、并发不变量与故障边界
-   └─ migration.md         v0 → v2 重构与裁剪说明
+压测分别发送一组换货请求和一组退款请求。`--concurrency` 是每组请求数，最多 32 个工作线程，首批通过屏障同步启动。`exchange_committed` 来自库存流水，`refund_committed` 来自成功退款记录。程序还核对明细件数、余额、回执和响应分类。未通过时进程返回非零状态。
+
+### 依赖与测试
+
+若当前环境缺少依赖，可安装到项目目录。基础工作台读取 `.deps`，临时 PostgreSQL 实验另读 `.deps/toolflow_lab`。本机 PostgreSQL 实验使用临时实例、随机口令和回环端口，正常结束时关闭清理。
+
+```powershell
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B -m pip install --target .deps -r requirements.txt
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B -m pip install --target .deps/toolflow_lab -r requirements-lab.txt
 ```
 
-## 当前边界与后续演进
+单元、并发、真实子进程退出恢复和 HTTP 测试使用临时 SQLite 数据库。最后一行是可选的浏览器测试，需 Playwright 和 Chromium。本机验证使用 Playwright 1.59.0，截图保存在 `outputs/toolflow_lab/`。
 
-- 当前本地存储使用规范化 SQLite（WAL + `BEGIN IMMEDIATE`），已验证单机多线程与多进程崩溃安全；若部署为多实例云端集群，只需将 `store.py` 替换为 PostgreSQL（表结构、约束与 SQL 语义基本一致，`FOR UPDATE` 替代文件写锁）。
-- 当前工作台为本机/内网演示服务，公网多租户部署前需补齐账号登录与 RBAC（区分客服与主管角色）。
+```powershell
+$env:PYTHONPATH = Join-Path -Path (Get-Location).Path -ChildPath '.deps'
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B -m unittest discover -s tests -v
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B ui_smoke.py
+```
 
-许可：[MIT License](LICENSE)。
+### 使用边界
+
+- 工作台仅监听本机回环地址。页面上的主管审批、接管身份、到账和发货均为模拟操作。演示令牌和同源检查不能替代身份鉴别、租户隔离及授权。
+- 可选模型配置见 [.env.example](.env.example)。移除 `--offline` 并配置模型后，消息原文和必要的商品信息会发给指定端点。请只使用获准传输的数据。离线场景中的模型响应由测试替身生成。
+- 退款、补差和发货均在模拟库中记录。接入真实商家前，需要按商家的渠道回执、退款规则、履约与权限体系实现业务接口。这里的演练只验证所覆盖的调度和数据。
+- [迁移说明](docs/migration.md)列出了旧库兼容和历史版本的边界。许可证见 [MIT](LICENSE)。
