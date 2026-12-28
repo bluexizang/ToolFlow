@@ -1,186 +1,146 @@
-"""使用已安装的本地模型或云端 Chat Completions 服务运行 ToolFlow。"""
+"""ToolFlow 命令行管理工具：初始化数据、导入 CSV、查看/批准工单、并发压测。"""
 
 from __future__ import annotations
 
 import argparse
-import os
+import json
+import tempfile
 from pathlib import Path
-import sys
+from typing import Any
 
-from toolflow.budgets import (
-    DEFAULT_MAX_MODEL_CALLS, DEFAULT_MAX_TOTAL_TOKENS,
-    DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MAX_REPAIRS,
-)
-
-
-ROOT = Path(__file__).resolve().parent
-PYTHON = Path(os.environ.get("TOOLFLOW_PYTHON") or sys.executable)
-
-
-def bootstrap() -> None:
-    """检查可选的解释器约束，优先加载隔离的项目依赖。"""
-    if sys.version_info < (3, 10):
-        raise RuntimeError("ToolFlow requires Python 3.10 or newer")
-    if Path(sys.executable).resolve() != PYTHON.resolve():
-        raise RuntimeError(f"Use the required interpreter: {PYTHON}")
-    sys.dont_write_bytecode = True
-    sys.path[:0] = [str(ROOT / ".deps"), str(ROOT / "upstream/tau2-bench-verified/src")]
-    from dotenv import load_dotenv
-    load_dotenv(ROOT / ".env", override=False)
-    os.environ["TAU2_DATA_DIR"] = str(ROOT / "upstream/tau2-bench-verified/data")
-    os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+from run_web import ROOT, bootstrap
 
 
 def main() -> int:
-    """接收控制台输入，由共享 LangGraph 执行完整用户轮次。"""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("local", "cloud"), default="local")
-    parser.add_argument("--base-url")
-    parser.add_argument("--model")
-    parser.add_argument("--api-key-env", default="TOOLFLOW_API_KEY")
-    parser.add_argument("--start-server", action="store_true")
-    parser.add_argument("--max-model-calls", type=int, default=DEFAULT_MAX_MODEL_CALLS)
-    parser.add_argument("--max-total-tokens", type=int, default=DEFAULT_MAX_TOTAL_TOKENS)
-    parser.add_argument("--seed", type=int)
-    parser.add_argument("--temperature", type=float)
-    parser.add_argument("--reasoning-effort")
-    parser.add_argument("--max-output-tokens", type=int, default=DEFAULT_MAX_OUTPUT_TOKENS)
-    parser.add_argument("--max-repairs", type=int, default=DEFAULT_MAX_REPAIRS, help="单步骤连续修正次数上限")
-    parser.add_argument("--request-timeout", type=float, default=180.0)
-    parser.add_argument("--check-config", action="store_true")
-    parser.add_argument("--single-line", action="store_true", help="Enter 提交单行；默认 /send 提交整段输入")
-    parser.add_argument("--retail-mode", choices=("extended", "official"), default="extended")
-    parser.add_argument("--store", type=Path, help="独立扩展数据库路径，仅用于 extended 模式")
-    parser.add_argument("--resume", help="恢复本版本 extended 会话的原 run_id")
-    args = parser.parse_args()
     bootstrap()
-    from loguru import logger
-    logger.remove()
-    logger.add(sys.stderr, level="ERROR")
-    from toolflow.model import ModelConfig
-    from toolflow.local_config import DEFAULT_LOCAL_MODEL
-    from toolflow.runtime import RetailRuntime
-    from toolflow.console import read_user_input
+    from toolflow import CustomerServiceAgent, WorkbenchError
+    from toolflow.engine import AfterSalesEngine
+    from toolflow.lab.scenarios import SCENARIOS, run_scenarios
+    from toolflow.lab.stress import stress
+    from toolflow.seed import import_tickets_csv, seed_demo_data
+    from toolflow.store import Store
 
-    server = None
-    runtime = None
-    try:
-        if args.backend == "cloud" and args.start_server:
-            parser.error("--start-server only applies to the local backend")
-        if args.retail_mode == "official" and args.store is not None:
-            parser.error("--store only applies to --retail-mode extended")
-        base_url = args.base_url
-        model_name = args.model
-        if args.backend == "cloud":
-            base_url = base_url or os.environ.get("TOOLFLOW_CLOUD_BASE_URL")
-            model_name = model_name or os.environ.get("TOOLFLOW_CLOUD_MODEL")
-            if not base_url or not model_name:
-                parser.error("Cloud mode needs --base-url/--model or TOOLFLOW_CLOUD_* settings")
-        config = ModelConfig(
-            backend=args.backend,
-            base_url=base_url or "http://127.0.0.1:11434/v1",
-            model=model_name or DEFAULT_LOCAL_MODEL, api_key_env=args.api_key_env,
-            seed=args.seed, temperature=args.temperature,
-            reasoning_effort=args.reasoning_effort,
-            max_tokens=args.max_output_tokens,
-            timeout_seconds=args.request_timeout,
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", type=Path, default=ROOT / "state/after_sales.sqlite3")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("seed", help="在空库中写入演示 SKU、订单与售后工单")
+    sub.add_parser("dashboard", help="查看工作台汇总指标")
+
+    ls = sub.add_parser("list", help="列出售后工单")
+    ls.add_argument("--status", default="all")
+    ls.add_argument("--risk", default="all")
+
+    imp = sub.add_parser("import", help="从 CSV 文件批量导入售后工单")
+    imp.add_argument("csv_file", type=Path)
+
+    for name, help_text in [
+        ("detail", "显示工单和当前报价的完整指纹"),
+        ("plan", "使用离线规则分析对话，仅保存建议或待批方案"),
+    ]:
+        command = sub.add_parser(name, help=help_text)
+        command.add_argument("ticket_id")
+
+    sub.add_parser("recover", help="核对上次提交后中断的操作，不重发交易")
+    for name, help_text in [
+        ("approve", "确认指定指纹并执行模拟操作"),
+        ("receipt", "核对原操作回执，不重新执行"),
+    ]:
+        command = sub.add_parser(name, help=help_text)
+        command.add_argument("ticket_id")
+        command.add_argument("proposal_id")
+        command.add_argument("--idempotency-key", required=True)
+        command.add_argument("--expected-params-hash", required=True)
+        if name == "approve":
+            command.add_argument(
+                "--supervisor", action="store_true", help="模拟主管批准"
+            )
+
+    st = sub.add_parser("stress", help="在临时库中运行真并发抢库存与防超退压测")
+    st.add_argument("--concurrency", type=int, default=50)
+    st.add_argument("--stock", type=int, default=10)
+
+    races = sub.add_parser("races", help="运行可控的独立竞态演练")
+    races.add_argument("--scenario", choices=["all", *SCENARIOS], default="all")
+    for command in [st, races]:
+        command.add_argument(
+            "--backend", choices=["sqlite", "postgres"], default="sqlite"
         )
-        if args.check_config:
-            from dataclasses import asdict
-            import json
-            summary = asdict(config)
-            summary["api_key_configured"] = (
-                bool(os.environ.get(config.api_key_env, "").strip())
-                if config.backend == "cloud" else False
-            )
-            summary["network_requests"] = 0
-            summary["max_model_calls"] = args.max_model_calls
-            summary["max_total_tokens"] = args.max_total_tokens
-            summary["max_repairs"] = args.max_repairs
-            summary["retail_mode"] = args.retail_mode
-            summary["store_path"] = str((args.store or ROOT / "state/retail_extended.sqlite3").resolve()) if args.retail_mode == "extended" else None
-            print(json.dumps(summary, ensure_ascii=False, indent=2))
-            return 0
-        if args.resume:
-            if args.retail_mode != "extended" or args.store is not None:
-                parser.error("--resume 使用原会话数据库，仅支持 extended")
-            runtime = RetailRuntime.resume(ROOT, args.resume)
-            config = runtime.config
+
+    args = parser.parse_args()
+    if args.cmd in {"stress", "races"}:
+        if args.cmd == "stress" and not (
+            1 <= args.stock <= 1_000_000 and 1 <= args.concurrency <= 500
+        ):
+            parser.error("库存须在 1 到 1000000 之间，请求数须在 1 到 500 之间")
+        if args.backend == "postgres":
+            from toolflow.lab.postgres import PostgresStore, temporary_postgres
+
+            with temporary_postgres() as pg:
+                if args.cmd == "races":
+                    report = run_scenarios(args.scenario, postgres=pg)
+                else:
+                    report = stress(
+                        PostgresStore(pg),
+                        concurrency=args.concurrency,
+                        stock=args.stock,
+                    )
+        elif args.cmd == "races":
+            report = run_scenarios(args.scenario)
         else:
-            runtime = RetailRuntime(
-                ROOT, config, args.max_model_calls,
-                args.max_total_tokens, retail_mode=args.retail_mode,
-                max_repairs=args.max_repairs,
-                store_path=(args.store or ROOT / "state/retail_extended.sqlite3")
-                if args.retail_mode == "extended" else None,
-            )
-        if config.backend == "local":
-            from toolflow.local_server import LocalServer
-            server = LocalServer(ROOT)
-            server.ensure_ready(start=args.start_server, model=config.model)
-        print(f"Run directory: {runtime.output}", flush=True)
-        print(f"Model: {config.backend} / {config.model}", flush=True)
-        print(f"Retail mode: {args.retail_mode}", flush=True)
-        print("/finish 结束，/status 查看预算，/new 新会话。", flush=True)
-        print("默认可粘贴多行；单独输入 /send 提交整段消息。确认单可直接用 /confirm 编号。", flush=True)
-        print("扩展模式会持久保存模拟账号和订单；官方模式使用每次运行的独立数据。", flush=True)
-        if args.resume:
-            resumed = runtime._get_flow().resume_pending()
-            if resumed is not None:
-                print(f"\nAgent> {resumed.content}", flush=True)
-        while True:
-            try:
-                content = read_user_input(single_line=args.single_line)
-            except ValueError as error:
-                print(f"[input] {error}（未调用模型）", flush=True)
-                continue
-            if content == "/finish":
-                runtime.close("user_stop")
-                break
-            if content == "/status":
-                print({
-                    "status": runtime.state.status,
-                    "model_calls": runtime.state.model_calls,
-                    "tool_calls": runtime.state.tool_calls,
-                    "total_tokens": runtime.state.total_tokens,
-                }, flush=True)
-                continue
-            if content == "/new":
-                runtime.close("user_reset")
-                runtime = RetailRuntime(
-                    ROOT, config, args.max_model_calls,
-                    args.max_total_tokens, retail_mode=args.retail_mode, max_repairs=args.max_repairs,
-                    store_path=(args.store or ROOT / "state/retail_extended.sqlite3") if args.retail_mode == "extended" else None,
+            with tempfile.TemporaryDirectory(prefix="tf-cli-stress-") as tmp:
+                report = stress(
+                    Store(Path(tmp) / "stress.sqlite3"),
+                    concurrency=args.concurrency,
+                    stock=args.stock,
                 )
-                print(f"New isolated run: {runtime.output}", flush=True)
-                continue
-            if not content:
-                continue
-            def show_node(node: str, data: dict) -> None:
-                """展示图刚完成的节点；控制台不再编排工具循环。"""
-                if node == "model":
-                    print("[graph] 模型已返回，正在校验…", flush=True)
-                if node in {"execute", "wait_tool"} and data.get("response"):
-                    result = data["response"]
-                    text = result.get("content") or ""
-                    preview = text if len(text) <= 800 else text[:800] + " … [完整内容已保存]"
-                    print(f"[result error={result['error']}] {preview}", flush=True)
-            print("[graph] 开始处理本轮…", flush=True)
-            message = runtime.run_turn(content, on_node=show_node)
-            if message is not None:
-                print(f"\nAgent> {message.content}", flush=True)
-    except (EOFError, KeyboardInterrupt):
-        if runtime:
-            runtime.close("operator_interrupt")
-    except Exception as error:
-        if runtime:
-            runtime.event("runtime_error", {"type": type(error).__name__, "message": str(error)})
-            runtime.close("runtime_error")
-        print(f"ToolFlow stopped: {type(error).__name__}: {error}", file=sys.stderr)
+        report["backend"] = args.backend
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["passed"] else 1
+
+    store = Store(args.db)
+    engine = AfterSalesEngine(store)
+    agent = CustomerServiceAgent(engine)
+    result: Any
+    try:
+        if args.cmd == "seed":
+            result = {"seeded": seed_demo_data(store, engine), "db": str(store.path)}
+        elif args.cmd == "dashboard":
+            result = engine.dashboard()
+        elif args.cmd == "list":
+            result = engine.list_tickets(status=args.status, risk_level=args.risk)
+        elif args.cmd == "import":
+            result = import_tickets_csv(
+                engine, args.csv_file.read_text(encoding="utf-8")
+            )
+        elif args.cmd == "detail":
+            result = engine.get_ticket_detail(args.ticket_id)
+        elif args.cmd == "plan":
+            result = agent.plan(args.ticket_id)
+        elif args.cmd == "recover":
+            result = engine.recover_pending()
+        elif args.cmd == "receipt":
+            result = agent.lookup_receipt(
+                args.ticket_id,
+                args.proposal_id,
+                idempotency_key=args.idempotency_key,
+                expected_params_hash=args.expected_params_hash,
+            )
+        else:
+            result = agent.execute(
+                args.ticket_id,
+                args.proposal_id,
+                idempotency_key=args.idempotency_key,
+                expected_params_hash=args.expected_params_hash,
+                supervisor_approved=args.supervisor,
+                actor="supervisor" if args.supervisor else "human",
+            )
+    except WorkbenchError as error:
+        print(json.dumps(error.to_dict(), ensure_ascii=False))
         return 1
-    finally:
-        if server is not None:
-            server.close()
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.cmd == "recover" and result["mismatches"]:
+        return 1
     return 0
 
 

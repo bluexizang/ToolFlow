@@ -1,183 +1,90 @@
-# Reliable Retail Service Agent
+# ToolFlow · 可嵌入的电商客服助手
 
-**Reliable Retail Service Agent（ToolFlow）**
+ToolFlow 聚焦售后对话里最容易出错的一步。客户确认时看到的商品、金额和订单状态，可能在工具执行前就发生变化。助手负责理解诉求、提出处理方案，在原确认仍有效时调用商家的工具，并核对结果。
 
-面向零售业务流程的可靠工具调用智能体，基于 [τ²-Bench-Verified](https://github.com/amazon-agi/tau2-bench-verified) Retail 模拟环境，研究多轮交互中的工具调用、业务规则校验、关键操作确认、执行结果回读、异常恢复与幂等性保障。**ToolFlow** 是本项目沿用的代码包名与仓库代号。
+| 入口 | 负责的事 | 使用者 |
+| --- | --- | --- |
+| [客服包 `toolflow_support`](toolflow_support/) | 分析对话、追问、识别撤回、提出方案、处理冲突和回查 | 已有电商系统的开发者 |
+| [本机工作台](toolflow/assets/index.html) | 查看客户消息、手工编辑、接管、模拟批准、查看账本 | 客服与测试人员 |
+| [模拟业务服务](toolflow/sandbox.py) | 提供可变化的商品、订单、库存、补款、发货和数据库状态 | 联调人员 |
+| [竞态实验室](toolflow/lab/) | 在隔离库中重现交错时序，独立核对数据库结果 | 测试与研究人员 |
 
-> **当前状态：开发版本，尚无正式模型效果结论。** 已有离线执行契约测试、有限本地模型交互和云端开发对话验证。完整模型对照、测试集泛化、Policy 违规率和误拦截率尚未系统测量；测试回放通过不等于 LLM 成功率。
+安装 `toolflow-support` 只会得到第一行的代码。商家保留商品管理、库存、资金、订单及身份权限的控制权。仓库中的工作台和模拟后端用于演练，均不包含在客服安装包中。
 
-## 功能
+## 本机体验
 
-- **原生 Tool Calling**：本地 Ollama 与云端 OpenAI-compatible Chat Completions。
-- **LangGraph 编排**：多轮控制台、本机 Web 与 Benchmark 共用节点、条件边和暂停恢复。
-- **执行校验**：schema、身份/订单归属、部分明确业务条件、精确参数确认和写后回读。
-- **失败恢复**：模型修正与用户补充分流；记录失败身份输入，避免无信息的重复查询。
-- **可观察性**：原始模型响应、实际工具轨迹、内部反馈、追加事件与状态快照分别保存。
-- **业务扩展**：独立 SQLite 中模拟注册和购买；与官方原始 Retail 模式隔离。
-- **对照入口**：官方 LLMAgent、基础安全 Runtime、增强规则、增强规则＋有限恢复。
-
-项目使用 LangGraph 1.2.22 和 SQLite 检查点。模型仍经现有 OpenAI-compatible 接口完成原生 Tool Calling，未使用 LangChain 的预制 Agent，也没有训练或 MCP 服务依赖。LangGraph 会间接安装 langchain-core；PyTorch 不参与训练或前向推理。
-
-**学习入口：[LangGraph 中文代码导读](docs/langgraph_guide.md)。** 从一条消息开始，按实际执行顺序阅读节点；包含查询、换货确认、错误修正、官方评测和状态保存的完整图解。
-
-## 执行流程
-
-```mermaid
-flowchart LR
-    U[用户消息] --> R[receive 节点]
-    R --> M[model 节点 / 原生模型 API]
-    M --> G[validate 校验]
-    G -->|修正| F[recover 节点]
-    F --> M
-    G -->|需要确认| C[confirm → wait_user 暂停]
-    C -->|明确确认：程序读取已批准方案| P[confirmed_call]
-    P --> A
-    C -->|拒绝或修改需求| M
-    G -->|允许执行| A[authorize 执行前复查]
-    A --> E[execute 本机工具 / wait_tool 官方执行]
-    E --> O[observe 观察结果]
-    O -->|查询| M
-    O -->|写入| V[prepare_readback → 回查 → verify_readback]
-    G -->|文本| W[reply → wait_user]
-    V --> S[summarize：只生成回复，禁止工具调用]
-    S --> W
-```
-
-Benchmark 中由官方 Orchestrator 唯一执行工具，Adapter 只生成消息。完整评测依据留在 runner 和 Evaluator，客服 Agent 不接收 evaluation_criteria 或标准动作。
-
-## 安装
-
-需要 Python **3.10+**、Git，以及支持原生工具调用的模型服务。已开发验证的平台为 Windows / Python 3.10，其他平台尚未完成完整验收。
-
-以下是作者本机的 Windows 绝对路径示例。请按自己的安装替换解释器和仓库路径；代码不再强制作者的 Python 路径。可用 `TOOLFLOW_PYTHON` 显式限制解释器。
+在 PowerShell 进入项目目录，使用指定解释器。已安装依赖的环境可直接启动。
 
 ```powershell
-git clone https://github.com/bluexizang/ToolFlow.git 'D:\projectsgit\ToolFlow'
-Set-Location -LiteralPath 'D:\projectsgit\ToolFlow'
-& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -m pip install --target 'D:\projectsgit\ToolFlow\.deps' -r 'D:\projectsgit\ToolFlow\requirements.txt'
-& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 'D:\projectsgit\ToolFlow\tools\setup_upstream.py'
-Copy-Item -LiteralPath '.env.example' -Destination '.env'
+Set-Location -LiteralPath 'D:\projectsgit\实习项目1'
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B run_web.py --offline --db state/support_demo.sqlite3
 ```
 
-上游版本由 [upstream.lock.json](upstream.lock.json) 固定。获取脚本不覆盖已有不同版本或有改动的工作区。`.deps` 是隔离依赖目录，不上传仓库；请先选择适合自己的隔离环境。固定的是直接依赖，不是所有平台的完整锁文件。
+打开 [客服工作台](http://127.0.0.1:8765/) 或 [竞态实验室](http://127.0.0.1:8765/lab)。首次使用空库时写入 6 张工单和 8 个规格。按 Ctrl+C 停止服务。`--offline` 强制使用本地规则，即使环境中已经配置了模型。
 
-## 模型与 Web
+建议先体验一次**确认后改价**。
 
-云端模式在本机 `.env` 配置：
+1. 在工作台选择 `TK-1003`。客户最后只想把白色台灯换成深空灰，台灯原价 259 元，目标价 279 元，待补 20 元。
+2. 在另一窗口打开“模拟商品库”，选择 `SKU-LMP-GRY`，将价格改为 299 元并提交。
+3. 回到旧页面点击“模拟主管批准”。旧确认会失效，新方案显示补 40 元。核对两处结果，商品库存仍有 2 件，账本没有补款。
+4. 再次确认新方案后，库存预留 1 件，工单进入“待补款”。可以选择模拟到账、模拟到期，或先发一条客户撤回消息再模拟到账。
+5. 希望重演时，可在实验室运行“确认后调价”。也可在商品页用已保存的规格生成一张新的模拟工单，无须重置原库。
 
-```dotenv
-TOOLFLOW_CLOUD_BASE_URL=https://your-provider.example/v1
-TOOLFLOW_CLOUD_MODEL=your-tool-calling-model
-TOOLFLOW_API_KEY=
+**数据隔离**　商品页、工单、模拟发货和支付按钮会修改所选演示库。实验室的预设场景和压测每次使用新库。后两者不接受工作台数据库作为实验目标。
+
+## 接入已有系统
+
+`CustomerServiceAgent` 只调用 [SupportGateway](toolflow_support/agent.py) 中的六个方法。可以直接实现 Python 接口，或使用 [HTTP 适配器](toolflow_support/remote.py)。[接入说明](docs/integration.md) 给出了完整的本机示例、字段约定、确认步骤与错误处理。
+
+```python
+from toolflow_support import CustomerServiceAgent, SupportGateway
+
+
+def analyze(gateway: SupportGateway, ticket_id: str) -> dict:
+    """读取客户最新诉求，返回答复建议或待批方案。"""
+    return CustomerServiceAgent(gateway).plan(ticket_id)
 ```
 
-Base URL 不包含 `/chat/completions`。完整配置会自动使网页出现云端选项；启动和配置检查不请求模型，发送消息可能产生供应商费用。兼容接口的推理字段、工具行为和价格统计需要逐供应商验证。
+`plan` 不提交交易。确认时需要单独提供方案 ID、原方案指纹和稳定的操作键。缺少条件写、执行幂等或回执回查能力时，助手拒绝执行交易。查询超时或响应丢失时，只回查原操作。模型只负责提取诉求，金额、库存、审批和最终写入由商家的业务接口裁定。
+
+构建独立客服包的命令为
 
 ```powershell
-& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -u 'D:\projectsgit\ToolFlow\run_web.py'
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B -m pip wheel . --no-build-isolation --no-deps --wheel-dir outputs/toolflow_lab
 ```
 
-打开 `http://127.0.0.1:8765`，选择模型及业务环境后新建对话，确认右侧版本为 `langgraph_extended_recovery_v4`。修改源码后需要重启旧服务。
-
-|环境|数据与用途|
-|---|---|
-|official|每个运行独享官方原始数据库，不包含在扩展模式注册的账号|
-|extended|账号、购买和回执保存到 `state/retail_extended.sqlite3`，仅模拟支付，不用于官方 Benchmark|
-
-本地模式可用 `--local-model 模型名:标签` 指定已安装 Ollama 模型。默认标签 `deepseek-v4-9b-heretic:q4_k_m` 是作者的定制安装，仓库不提供或自动下载权重，也不据此认定为官方 DeepSeek 模型。已有服务直接使用；需要启动已有服务时加 `--start-server`，安装位置可由 `.env.example` 的可选变量配置。
-
-控制台示例：
+## 复现竞态
 
 ```powershell
-& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -u 'D:\projectsgit\ToolFlow\run_cli.py' --backend cloud --retail-mode extended
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B run_cli.py races --backend sqlite
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B run_cli.py races --backend postgres --scenario deadline
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B run_cli.py stress --backend postgres --concurrency 50 --stock 10
 ```
 
-控制台支持 `/send`、`/finish`、`/new`、`/status` 和核对单中的 `/confirm`。本版本创建的持久化 extended 会话可用 `--resume 原run_id` 接回原历史和图执行位置；网页服务重启后可恢复本标签页保存的原会话，也可填写运行编号恢复。
+[14 个场景的触发条件和判据](docs/architecture.md#竞态场景)覆盖客户改口、人工接管、调价、争抢库存、仓库发货、超时回查、重启恢复、重复确认、补款乱序、合法后继写入及库存缺流水。演练结果含事件轨迹和直接查询数据库得到的 `evidence`。故意破坏库存的场景以系统发现异常并暂停处理为通过条件。
 
-extended 写入使用独立于模型调用编号的操作编号，业务变更与回执在同一 SQLite 事务提交。恢复遇到已提交操作时取回旧结果，不重新写入；未提交操作仍检查批准时的数据库版本。旧版本记录缺少完整快照，不能安全自动续跑；官方模式及无持久数据库的测试会话不提供跨进程恢复。详见 [恢复说明与测试](docs/extended_recovery.md)。
+压测分别发送一组换货请求和一组退款请求。`--concurrency` 是每组请求数，最多 32 个工作线程，首批通过屏障同步启动。`exchange_committed` 来自库存流水，`refund_committed` 来自成功退款记录。程序还核对明细件数、余额、回执和响应分类。未通过时进程返回非零状态。
 
-恢复控制台示例（保留原模型配置、预算与数据库）：
+### 依赖与测试
+
+若当前环境缺少依赖，可安装到项目目录。基础工作台读取 `.deps`，临时 PostgreSQL 实验另读 `.deps/toolflow_lab`。本机 PostgreSQL 实验使用临时实例、随机口令和回环端口，正常结束时关闭清理。
 
 ```powershell
-& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -u 'D:\projectsgit\实习项目1\run_cli.py' --resume 原run_id
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B -m pip install --target .deps -r requirements.txt
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B -m pip install --target .deps/toolflow_lab -r requirements-lab.txt
 ```
 
-## 验证和评测
-
-当前设计见 [核心评测方案](docs/evaluation_plan.md)：复用现有环境，检查真实业务、自动确认和异常中断处理。
-
-2026-11-23 实测见 [核心评测结果](docs/evaluation_results.md)：8 个真实业务任务通过，107 项离线回归通过；同时发现写后模型总结的云端协议兼容缺陷，不能把业务成功等同于整条回复链路正常。
-
-同日修补后：110 项离线回归通过，12 次真实写后模型回复均正常；同批业务复测为 7/8，另发现用户撤回部分需求时被旧商品规则误拦截，详见报告第九节。
-
-extended 幂等与会话恢复修订：124 项离线回归通过，包含提交前/后强制终止并恢复原图、跨重启取回旧回执、原 run_id 与 Guard 重建，以及 CLI/Web 恢复入口。此项为工程验证，不是新的模型效果成绩。
-
-**extended 最新专项评测**见 [修复与结果](docs/extended_evaluation_results.md)：中英文换货改口已实际通过，完整复测 8/8；最终源码轮前 6 项通过，后 2 项因云服务余额不足（HTTP 402）中止。最终离线回归 138 项全部通过。注册购买、确认与恢复均使用独立 extended SQLite，不再用官方模式成绩代替。
-
-离线验收无需 API Key 或 GPU 模型：
+单元、并发、真实子进程退出恢复和 HTTP 测试使用临时 SQLite 数据库。最后一行是可选的浏览器测试，需 Playwright 和 Chromium。本机验证使用 Playwright 1.59.0，截图保存在 `outputs/toolflow_lab/`。
 
 ```powershell
-& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B 'D:\projectsgit\ToolFlow\tools\check.py'
+$env:PYTHONPATH = Join-Path -Path (Get-Location).Path -ChildPath '.deps'
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B -m unittest discover -s tests -v
+& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B ui_smoke.py
 ```
 
-验收阻断外部 socket，只允许回环 HTTP。测试使用协议响应 fixture，生产入口不使用这些响应；它们不是模型效果数据。当前验收报告写入被忽略的 `runs/checks/`。
+### 使用边界
 
-只检查官方评测配置，不请求模型：
-
-```powershell
-& 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 'D:\projectsgit\ToolFlow\run_benchmark.py' --check-config
-```
-
-实际评测需显式 `--run`，同时涉及客服模型和官方用户模拟器。先在 train 开发任务验证接口，再冻结协议开展对照；已经调试的 Task 0 不能作为测试集泛化证据。
-
-默认每个会话/试验角色：480 次模型调用、累计 240 万 tokens、单次输出 8192 tokens、连续修正 10 次。CLI 可覆盖；这是程序检查阈值，不是供应商费用封顶。缺用户信息会正常补问，不消耗模型修正次数。
-
-## 代码导航
-
-当前目录只保留本版本源码、测试和当前版本文档。先读 `docs/langgraph_guide.md`，再读 `toolflow/graph.py:build_graph`；首次阅读无需进入第三方目录。
-
-```text
-ToolFlow/
-├─ run_cli.py              控制台入口、依赖和环境初始化
-├─ run_web.py              本机网页入口
-├─ run_benchmark.py        官方评测入口
-├─ requirements.txt        唯一依赖清单
-├─ toolflow/               自研图、模型接口、业务规则与网页服务
-├─ tests/                  当前版本离线回归
-├─ tools/                  上游获取、离线验收与 extended 专项评测
-├─ docs/                   中文导读、架构、开发说明、当前状态与评测方案
-├─ .github/                GitHub Actions 离线 CI
-├─ upstream/               固定版本的官方代码和模拟数据，仅本机
-├─ .deps/                  隔离 Python 依赖，仅本机
-├─ state/                  持久业务数据库，仅本机
-└─ runs/                   新运行产生的日志和检查点，仅本机
-```
-
-`upstream/` 和 `.deps/` 是当前程序实际依赖，不能当作旧文件删除；它们不上传 GitHub。旧阶段文档、临时脚本、历史对话和旧验收产物已经清除。
-
-|模块|职责|
-|---|---|
-|run_cli.py / run_web.py|真实用户入口|
-|run_benchmark.py / toolflow/benchmark.py|官方编排、评分和对照适配|
-|toolflow/model.py / settings.py|模型协议与配置|
-|toolflow/runtime.py|会话、决策、交互执行、回读和审计|
-|toolflow/graph.py / graph_state.py|唯一 LangGraph 编排、暂停恢复和图状态|
-|toolflow/validation.py / recovery.py|证据校验、身份状态、确认与错误分流|
-|toolflow/exchange_intent.py|换货当前需求状态与来源事件，处理新增、撤回与范围替换|
-|toolflow/commerce.py|注册购买扩展与 SQLite 事务|
-|toolflow/web.py|本机 HTTP、会话串行与请求去重|
-|tests/|离线契约和回归测试|
-
-官方 Retail 工具、数据、policy、消息类型、用户模拟器、原始 Baseline、Orchestrator 和 Evaluator 来自上游。ToolFlow 的贡献是围绕这些组件的交互、校验和恢复工程，详见 [第三方声明](THIRD_PARTY_NOTICES.md)。
-
-## 当前限制
-
-- 复杂自然语言、否定和数量意图仍可能理解错误；确认单不是完备语义保证。
-- 规则只覆盖部分明确 Policy；正式违规率和误拦截率尚未测量。
-- 云端费用未知时保持未估算；固定 seed 不保证供应商逐字复现。
-- Web 仅为本机演示，没有公网多租户登录或真实支付能力。GitHub Pages 可展示文档，不能直接运行 Python 后端。
-- 后续重点是实际模型回归、误拦截标注、固定故障计划和冻结后的 held-out 评测。
-
-[当前状态](docs/project_status.md) · [架构与阅读顺序](docs/system_overview.md) · [开发和隐私边界](docs/development.md)
-
-代码采用 [MIT License](LICENSE)。密钥、原始对话、业务数据库、完整本地核验材料和模型权重不公开。
+- 工作台仅监听本机回环地址。页面上的主管审批、接管身份、到账和发货均为模拟操作。演示令牌和同源检查不能替代身份鉴别、租户隔离及授权。
+- 可选模型配置见 [.env.example](.env.example)。移除 `--offline` 并配置模型后，消息原文和必要的商品信息会发给指定端点。请只使用获准传输的数据。离线场景中的模型响应由测试替身生成。
+- 退款、补差和发货均在模拟库中记录。接入真实商家前，需要按商家的渠道回执、退款规则、履约与权限体系实现业务接口。这里的演练只验证所覆盖的调度和数据。
+- [迁移说明](docs/migration.md)列出了旧库兼容和历史版本的边界。许可证见 [MIT](LICENSE)。

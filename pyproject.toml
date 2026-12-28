@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "toolflow-support"
+version = "2.1.0"
+description = "Embeddable customer service assistant with conditional proposals and receipt recovery."
+requires-python = ">=3.10"
+dependencies = ["httpx>=0.28,<1", "pydantic>=2.10,<3"]
+license = {file = "LICENSE"}
+
+[tool.setuptools]
+packages = ["toolflow_support"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+toolflow_support = ["py.typed"]

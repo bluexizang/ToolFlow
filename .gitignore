@@ -2,6 +2,7 @@
 upstream/
 .deps/
 runs/
+/outputs/
 __pycache__/
 *.py[cod]
 .pytest_cache/

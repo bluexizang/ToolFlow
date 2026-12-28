@@ -1,32 +1,28 @@
-name: Offline contract tests
+name: Offline tests & concurrency stress
 on:
   push:
-    branches: [main]
+    branches: [main, refactor/*]
   pull_request:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  offline:
-    runs-on: windows-latest
-    timeout-minutes: 20
-    env:
-      LOGURU_LEVEL: ERROR
-      NO_PROXY: 127.0.0.1,localhost
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ['3.10', '3.12']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        id: python
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
-          cache: pip
-          cache-dependency-path: requirements.txt
-      - name: Install isolated dependencies
-        shell: pwsh
-        run: "& '${{ steps.python.outputs.python-path }}' -m pip install --target .deps -r requirements.txt"
-      - name: Fetch pinned upstream
-        shell: pwsh
-        run: "& '${{ steps.python.outputs.python-path }}' -X utf8 tools/setup_upstream.py"
-      - name: Run offline acceptance
-        shell: pwsh
-        run: "& '${{ steps.python.outputs.python-path }}' -X utf8 -B tools/check.py"
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run unit, concurrency, recovery and API tests
+        run: python -X utf8 -m unittest discover -s tests -v
+      - name: Run CLI concurrency stress check
+        run: python -X utf8 run_cli.py stress --concurrency 50 --stock 10
