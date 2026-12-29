@@ -6,6 +6,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from toolflow_support.reads import public_conversation
+
 from .engine import AfterSalesEngine
 from .models import CaseVersion, DraftProposal, ServiceReply, WorkbenchError
 
@@ -52,17 +54,26 @@ def _case(detail: Record) -> Record:
     """提供助手必需的上下文，排除收货地址、其他工单的账本和内部审计。"""
     order = detail["order"]
     ticket = detail["ticket"]
+    if ticket["customer_id"] != order["customer_id"]:
+        raise WorkbenchError("GATEWAY_MISMATCH", "订单归属不一致", 409)
     return {
         "ticket": {
             k: ticket[k]
             for k in ("ticket_id", "revision", "owner", "status", "order_id")
         },
-        "order": {k: order[k] for k in ("order_id", "status", "version", "items")},
-        "messages": [
-            {"role": entry["role"], "content": entry["content"]}
-            for entry in detail["messages"]
-            if entry["role"] in {"customer", "agent"}
-        ],
+        "order": {
+            k: order[k]
+            for k in (
+                "order_id",
+                "status",
+                "version",
+                "items",
+                "paid_amount_cents",
+                "refunded_cents",
+                "remaining_refundable_cents",
+            )
+        },
+        "messages": public_conversation(detail["messages"]),
         "advice": detail.get("advice"),
         "active_proposal": detail.get("active_proposal"),
     }

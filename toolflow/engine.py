@@ -6,9 +6,13 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from typing import Any
 
+from toolflow_support.replies import quote_reply, receipt_reply
+
+from .conversation import CustomerScope, describe_items, publish
 from .effects import (
     load_targets,
     move_stock,
@@ -41,7 +45,14 @@ class AfterSalesEngine:
         receipt_lookup=True,
     )
 
-    def __init__(self, store: Database, policy: PolicyConfig | None = None) -> None:
+    def __init__(
+        self,
+        store: Database,
+        policy: PolicyConfig | None = None,
+        *,
+        customer: CustomerScope | None = None,
+    ) -> None:
+        self.customer = customer
         self.store = store
         self.policy = policy or PolicyConfig()
 
@@ -95,6 +106,8 @@ class AfterSalesEngine:
 
     def available_variants(self, order_id: str) -> list[dict[str, Any]]:
         """只将订单涉及的同款在售规格暴露给客服。"""
+        if self.customer and self.customer.order_id != order_id:
+            raise WorkbenchError("CUSTOMER_SCOPE", "无法读取其他订单的商品", 403)
         with self.store.connect() as conn:
             return [
                 dict(row)
@@ -155,6 +168,15 @@ class AfterSalesEngine:
                     "TICKET_NOT_FOUND", f"工单 {ticket_id} 不存在", status=404
                 )
             order = self._load_order_snapshot(conn, ticket["order_id"])
+            if self.customer:
+                self.customer.check(ticket, order)
+            verifying = (
+                conn.execute(
+                    "SELECT 1 FROM pending_readbacks WHERE ticket_id = ? LIMIT 1",
+                    (ticket_id,),
+                ).fetchone()
+                is not None
+            )
             messages = [
                 dict(r)
                 for r in conn.execute(
@@ -203,8 +225,25 @@ class AfterSalesEngine:
                     (ticket_id,),
                 )
             ]
+        reply = (
+            advice.get("reply")
+            if (
+                advice.get("revision") == ticket["revision"]
+                and advice.get("order_version") == order["version"]
+            )
+            else None
+        )
+        quote = None
+        if (
+            active
+            and ticket["status"] == "proposed"
+            and active["expected_order_version"] == order["version"]
+        ):
+            quote = quote_reply(active).model_dump()
         return {
             "ticket": ticket,
+            "verifying": verifying,
+            "reply": quote or reply,
             "hold": hold,
             "order": order,
             "messages": messages,
@@ -212,12 +251,7 @@ class AfterSalesEngine:
             "proposals": proposals,
             "ledger": ledger,
             "audits": audits,
-            "advice": (
-                advice.get("reply")
-                if advice.get("revision") == ticket["revision"]
-                and advice.get("order_version") == order["version"]
-                else None
-            ),
+            "advice": reply,
         }
 
     def list_ledger(self, limit: int = 100) -> list[dict[str, Any]]:
@@ -312,7 +346,7 @@ class AfterSalesEngine:
         text = content.strip()
         if not text:
             raise WorkbenchError("EMPTY_MESSAGE", "消息内容不能为空")
-        if role not in {"customer", "agent", "system"}:
+        if role not in {"customer", "agent", "system", "reply"}:
             raise WorkbenchError("INVALID_ROLE", "不支持的消息角色")
         now = utc_now()
         with self.store.connect(write=True) as conn:
@@ -324,11 +358,22 @@ class AfterSalesEngine:
                 raise WorkbenchError(
                     "TICKET_NOT_FOUND", f"工单 {ticket_id} 不存在", status=404
                 )
-            conn.execute(
-                "INSERT INTO ticket_messages (ticket_id, role, content, created_at) "
-                "VALUES (?, ?, ?, ?)",
-                (ticket_id, role, text, now),
-            )
+            if self.customer:
+                self._check_customer(conn, ticket)
+                if role != "customer" or ticket["status"] not in {
+                    "open",
+                    "proposed",
+                    "awaiting_payment",
+                }:
+                    raise WorkbenchError("CASE_PAUSED", "当前售后已暂停或结束", 409)
+            if role == "reply":
+                publish(conn, ticket_id, text)
+            else:
+                conn.execute(
+                    "INSERT INTO ticket_messages (ticket_id, role, content, created_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (ticket_id, role, text, now),
+                )
             # 客户发来新消息可能意味着改口，自动将尚未执行的旧提案置为过期，防止误批。
             if (
                 role == "customer"
@@ -377,7 +422,20 @@ class AfterSalesEngine:
                 actor,
                 {"role": role},
             )
-        return self.get_ticket_detail(ticket_id)
+        detail = self.get_ticket_detail(ticket_id)
+        if self.customer and detail["ticket"]["revision"] != ticket["revision"] + 1:
+            raise WorkbenchError("STALE_CONTEXT", "对话已更新，请查看最新消息", 409)
+        return detail
+
+    def _check_customer(self, conn: Transaction, ticket: Any) -> None:
+        """在工单锁内验证当前登录范围，按工单、订单的顺序加锁。"""
+        if self.customer:
+            conn.lock("order", ticket["order_id"])
+            order = conn.execute(
+                "SELECT customer_id, order_id FROM orders WHERE order_id = ?",
+                (ticket["order_id"],),
+            ).fetchone()
+            self.customer.check(dict(ticket), dict(order))
 
     # ------------------------------------------------------------------
     # 提案精算、保存与驳回
@@ -405,12 +463,16 @@ class AfterSalesEngine:
             oid = ticket["order_id"]
             conn.lock("order", oid)
             current = conn.execute(
-                "SELECT version FROM orders WHERE order_id = ?", (oid,)
+                "SELECT order_id, customer_id, version FROM orders WHERE order_id = ?",
+                (oid,),
             ).fetchone()
             if current["version"] != context.order_version:
                 raise WorkbenchError(
                     "ORDER_VERSION_CONFLICT", "订单已更新，请重新查询", 409
                 )
+            if self.customer:
+                self.customer.check(dict(ticket), dict(current))
+                publish(conn, tid, reply.message)
             now = utc_now()
             conn.execute(
                 "UPDATE proposals SET status = 'superseded', updated_at = ? "
@@ -531,6 +593,8 @@ class AfterSalesEngine:
                 raise WorkbenchError(
                     "ORDER_VERSION_CONFLICT", "订单已更新，请重新查询", 409
                 )
+            if self.customer:
+                self.customer.check(dict(ticket), order)
             skus = load_targets(conn, draft)
             recent_count = self._recent_ticket_count(conn, ticket["customer_id"])
             evaluation = evaluate_proposal(
@@ -548,13 +612,21 @@ class AfterSalesEngine:
                 "WHERE ticket_id = ? AND status = 'pending'",
                 (now, ticket_id),
             )
+            notify = self.customer is not None
+            if actor == "requote" and ticket["active_proposal_id"]:
+                original = conn.execute(
+                    "SELECT customer_notified FROM proposals WHERE proposal_id = ?",
+                    (ticket["active_proposal_id"],),
+                ).fetchone()
+                notify = bool(original and original["customer_notified"])
+            summary = describe_items(draft, order["items"], skus)
             conn.execute(
                 "INSERT INTO proposals "
                 "(proposal_id, ticket_id, order_id, action, status, risk_level, "
                 "params_json, params_hash, expected_order_version, "
                 "computed_refund_cents, computed_charge_cents, reasons_json, "
-                "source, evidence_quote, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "source, evidence_quote, customer_summary, customer_notified, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     pid,
                     ticket_id,
@@ -569,6 +641,8 @@ class AfterSalesEngine:
                     json.dumps(evaluation.reasons, ensure_ascii=False),
                     draft.source,
                     draft.evidence_quote,
+                    summary,
+                    int(notify),
                     now,
                     now,
                 ),
@@ -596,6 +670,18 @@ class AfterSalesEngine:
                     "params_hash": evaluation.params_hash[:16],
                 },
             )
+            if notify:
+                reply = quote_reply(
+                    {
+                        "action": draft.action,
+                        "customer_summary": summary,
+                        "params": evaluation.params,
+                        "computed_charge_cents": evaluation.charge_cents,
+                        "computed_refund_cents": evaluation.refund_cents,
+                    }
+                )
+                prefix = "原方案已失效，报价已更新。" if actor == "requote" else ""
+                publish(conn, ticket_id, prefix + reply.message)
             auto_execute = (
                 self.policy.auto_execute_l0
                 and evaluation.risk_level == "L0"
@@ -854,6 +940,23 @@ class AfterSalesEngine:
                         "revision = revision + 1, last_error = ?, updated_at = ? WHERE ticket_id = ?",
                         ("回读不一致：" + ", ".join(mismatch), utc_now(), tid),
                     )
+                if mismatch:
+                    publish(conn, tid, "本次操作仍需人工核对，请勿重复提交或付款。")
+                else:
+                    reply = receipt_reply(result)
+                    if reply and result["ticket_status"] == "awaiting_payment":
+                        hold = conn.execute(
+                            "SELECT state, interrupted FROM exchange_holds WHERE proposal_id = ?",
+                            (result["proposal_id"],),
+                        ).fetchone()
+                        if (
+                            not hold
+                            or hold["state"] != "reserved"
+                            or hold["interrupted"]
+                        ):
+                            reply = None
+                    if reply:
+                        publish(conn, tid, reply.message)
                 self._audit(
                     conn,
                     tid,
@@ -1169,4 +1272,6 @@ class AfterSalesEngine:
                     {"code": code, "message": message},
                 )
         except Exception:
-            logging.exception("冲突审计写入失败，保留原业务错误 %s", code)
+            logging.getLogger(__name__).exception(
+                "冲突审计写入失败，保留原业务错误 %s", code
+            )

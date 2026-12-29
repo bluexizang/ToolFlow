@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import sqlite3
-from contextlib import contextmanager
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, ContextManager, Iterator, Protocol
+from typing import Any, Protocol
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS inventory_skus (
@@ -71,6 +72,7 @@ CREATE TABLE IF NOT EXISTS ticket_messages (
     ticket_id TEXT NOT NULL REFERENCES after_sales_tickets(ticket_id) ON DELETE CASCADE,
     role TEXT NOT NULL CHECK (role IN ('customer', 'agent', 'system')),
     content TEXT NOT NULL,
+    customer_visible INTEGER NOT NULL DEFAULT 0 CHECK (customer_visible IN (0, 1)),
     created_at TEXT NOT NULL
 );
 
@@ -86,6 +88,8 @@ CREATE TABLE IF NOT EXISTS proposals (
     )),
     risk_level TEXT NOT NULL CHECK (risk_level IN ('L0', 'L1', 'L2')),
     params_json TEXT NOT NULL,
+    customer_summary TEXT,
+    customer_notified INTEGER NOT NULL DEFAULT 0 CHECK (customer_notified IN (0, 1)),
     params_hash TEXT NOT NULL,
     expected_order_version INTEGER NOT NULL CHECK (expected_order_version >= 1),
     computed_refund_cents INTEGER NOT NULL CHECK (computed_refund_cents >= 0),
@@ -214,6 +218,13 @@ LEFT JOIN exchange_holds h ON h.proposal_id = t.active_proposal_id
 def _upgrade_schema(conn: sqlite3.Connection) -> None:
     """为 v2 演示库增量加列，保留原订单和不可变回执。"""
     additions = {
+        "ticket_messages": {
+            "customer_visible": "INTEGER NOT NULL DEFAULT 0 CHECK (customer_visible IN (0, 1))"
+        },
+        "proposals": {
+            "customer_summary": "TEXT",
+            "customer_notified": "INTEGER NOT NULL DEFAULT 0 CHECK (customer_notified IN (0, 1))",
+        },
         "inventory_skus": {
             "product_id": "TEXT",
             "version": "INTEGER NOT NULL DEFAULT 1 CHECK (version > 0)",
@@ -278,7 +289,9 @@ class Transaction(Protocol):
 class Database(Protocol):
     """事务由调用方划定，读取使用一致快照。"""
 
-    def connect(self, *, write: bool = False) -> ContextManager[Transaction]: ...
+    def connect(
+        self, *, write: bool = False
+    ) -> AbstractContextManager[Transaction]: ...
 
 
 class LocalTransaction(sqlite3.Connection):

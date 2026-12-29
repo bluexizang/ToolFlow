@@ -8,6 +8,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from .conversation import publish
 from .effects import move_stock, order_digest, record_change, stock_demand
 from .engine import AfterSalesEngine
 from .models import (
@@ -265,7 +266,9 @@ class Sandbox:
             except WorkbenchError as error:
                 if error.code == "RECONCILIATION_REQUIRED":
                     continue
-                logging.exception("到期预留 %s 释放失败，保留原状态等待核对", pid)
+                logging.getLogger(__name__).exception(
+                    "到期预留 %s 释放失败，保留原状态等待核对", pid
+                )
                 continue
             released += int(result["applied"] and not result["replayed"])
         return released
@@ -482,5 +485,15 @@ class Sandbox:
                 json.dumps({"event_id": event_id, "proposal_id": pid}),
                 now,
             ),
+        )
+        publish(
+            conn,
+            tid,
+            {
+                "paid": "已确认补款，换货已完成。",
+                "expired": "预留已到期，库存已释放。如需换货，请重新申请报价。",
+                "payment_review": "已收到补款，换货已暂停，客服将核对款项和您的最新要求。",
+                "late_payment": "预留失效后收到补款，款项待人工核对，请勿重复付款。",
+            }[state],
         )
         record_change(conn, oid, version, operation, before, movements)

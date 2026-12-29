@@ -14,6 +14,7 @@ from .models import (
     ServiceReply,
     WorkbenchError,
 )
+from .replies import quote_reply, with_receipt_reply
 
 Payload = dict[str, Any]
 
@@ -86,7 +87,9 @@ class CustomerServiceAgent:
         self.config = config or DrafterConfig()
         self.transport = transport
 
-    def plan(self, ticket_id: str) -> Payload:
+    def plan(
+        self, ticket_id: str, *, expected_context: CaseVersion | None = None
+    ) -> Payload:
         """分析最新对话。此入口永不提交交易。"""
         detail = self.gateway.get_ticket_detail(ticket_id)
         ticket = detail["ticket"]
@@ -98,39 +101,62 @@ class CustomerServiceAgent:
             raise WorkbenchError(
                 "GATEWAY_MISMATCH", "业务接口返回了其他工单或订单", 502
             )
+        if expected_context is not None and context != expected_context:
+            raise WorkbenchError("STALE_CONTEXT", "对话已更新，请查看最新进度", 409)
+        if ticket.get("customer_id") != detail["order"].get("customer_id"):
+            raise WorkbenchError("GATEWAY_MISMATCH", "工单和订单归属不一致", 502)
         if ticket["owner"] != "agent":
             raise WorkbenchError("HUMAN_TAKEOVER", "人工已接管，请先交还客服助手", 409)
         if ticket["status"] not in {"open", "proposed"}:
             raise WorkbenchError("CASE_PAUSED", "请先核对当前处理进度", 409)
-        variants = self.gateway.available_variants(ticket["order_id"])
+        tools_used: list[str] = []
         decision = draft_from_ticket(
             detail,
-            variants,
+            lambda: self.gateway.available_variants(ticket["order_id"]),
             config=self.config,
             transport=self.transport,
+            tools_used=tools_used,
         )
         if not self.gateway.capabilities.conditional_write:
+            suggestion = (
+                decision
+                if isinstance(decision, ServiceReply)
+                else ServiceReply(
+                    action="handoff", message="业务接口未提供版本校验，请由人工处理。"
+                )
+            ).model_dump()
             return {
                 **detail,
-                "advice": (
-                    decision
-                    if isinstance(decision, ServiceReply)
-                    else ServiceReply(
-                        action="handoff",
-                        message="业务接口未提供版本校验，请由人工处理。",
-                    )
-                ).model_dump(),
+                "advice": suggestion,
+                "reply": suggestion,
+                "tools_used": tools_used,
             }
         if isinstance(decision, ServiceReply):
-            return self.gateway.record_advice(context, decision)
-        try:
-            return self.gateway.save_proposal(
-                ticket_id, decision, actor=decision.source
+            result = self.gateway.record_advice(context, decision)
+        else:
+            try:
+                result = self.gateway.save_proposal(
+                    ticket_id, decision, actor=decision.source
+                )
+            except WorkbenchError as error:
+                if error.code not in {"OUT_OF_STOCK", "SKU_UNLISTED", "SKU_NOT_FOUND"}:
+                    raise
+                result = self._offer_alternatives(detail, decision)
+        saved = result["ticket"]
+        if (
+            saved["ticket_id"] != ticket_id
+            or saved["order_id"] != ticket["order_id"]
+            or saved["revision"] != context.revision + 1
+            or result["order"]["version"] != context.order_version
+        ):
+            raise WorkbenchError(
+                "STALE_CONTEXT", "对话或订单已变化，请刷新当前状态", 409
             )
-        except WorkbenchError as error:
-            if error.code not in {"OUT_OF_STOCK", "SKU_UNLISTED", "SKU_NOT_FOUND"}:
-                raise
-            return self._offer_alternatives(detail, decision)
+        proposal = result.get("active_proposal")
+        reply = result.get("advice")
+        if proposal and saved["status"] == "proposed":
+            reply = quote_reply(proposal).model_dump()
+        return {**result, "reply": reply, "tools_used": tools_used}
 
     def _offer_alternatives(self, detail: Payload, draft: DraftProposal) -> Payload:
         """重新查询可行的同款规格，保留选择权，绝不自动替换客户的目标。"""
@@ -193,7 +219,7 @@ class CustomerServiceAgent:
                 actor=actor,
             )
             if self._matches(result, ticket_id, proposal_id, key, fingerprint):
-                return result
+                return with_receipt_reply(result)
         except (TimeoutError, ConnectionError, httpx.TransportError):
             # 网络中断和缺失核对证据都只能查询原操作。
             return self.lookup_receipt(
@@ -272,7 +298,7 @@ class CustomerServiceAgent:
             raise WorkbenchError(
                 "OUTCOME_UNKNOWN", "回执未验证或与确认不符，请人工核对", 409
             )
-        return result
+        return with_receipt_reply(result)
 
     def _recover_conflict(self, ticket_id: str, proposal_id: str, code: str) -> None:
         """只处理仍属当前对话的原提案，已接管或已改口时不覆盖新工作。"""
