@@ -27,13 +27,27 @@ with httpx.Client(base_url="http://127.0.0.1:8765/", trust_env=False, timeout=10
     )
     agent = CustomerServiceAgent(gateway)
     result = agent.plan("TK-1006")
-    print(json.dumps(result.get("advice") or result.get("active_proposal"), ensure_ascii=False))
+    print(json.dumps({k: result[k] for k in ("reply", "active_proposal", "tools_used")}, ensure_ascii=False))
 '@ | & 'D:\Scoop\apps\anaconda3\current\App\envs\yolov8\python.exe' -X utf8 -B -
 ```
 
 本机的 `/api/bootstrap` 用于演示。同一进程内可以直接把实现 [`SupportGateway`](../toolflow_support/agent.py) 的对象传给 `CustomerServiceAgent`。跨服务时由宿主配置 `httpx.Client` 的基地址、认证凭据、超时和连接池，并关闭交易请求的自动重试。客户端由调用方关闭。
 
-## 六个工具的约定
+## 模型能调用的三个查询
+
+启用在线模型时，先由宿主验证登录身份和工单归属，再调用 `CustomerServiceAgent(gateway, DrafterConfig.from_env()).plan(ticket_id)`。在 SDK 进程中，需要宿主预先配置环境变量。工作台入口会加载项目的本地环境配置。模型首次只看到指令、公开对话及以下工具声明。订单和售后进度读取同一个初始快照，规格按需另查。
+
+| 模型函数 | 参数 | 数据边界 |
+| --- | --- | --- |
+| `get_order` | `{}` | 本订单状态、实付金额（如有）、商品明细号、规格、单价和剩余数量 |
+| `list_variants` | `{"order_item_id": 3}` | 只接受本订单明细号，仅返回该商品的在售规格、单价和库存快照 |
+| `get_service_progress` | `{}` | 本工单进度、当前方案类型与状态、已退换和预留数量，以及宿主提供的退款累计和上限 |
+
+金额单位为分。模型不接收任意客户号、订单号、工单号、SQL 或操作键作为查询参数。查询工具也不包括计算器、写入、审批和回执回查。回执回查可能触发商家核对及状态更新，必须由宿主控制。
+
+`DrafterConfig` 默认最多 4 轮、合计 8 次查询，允许同轮发出多个请求，也可以直接作答。调用 ID 与工具结果逐一配对。越界、未知工具、重复调用 ID、无效参数或超限都会终止本轮。端点必须支持当前项目使用的 Chat Completions 工具协议和 JSON 输出。配置不全或在线失败时不会转入离线规则。完全未配置端点及模型、显式传入空配置或使用 `--offline` 时，走独立的本地演示规则。
+
+## 宿主的六个业务接口
 
 HTTP 适配器向基地址下的 `support/v1/` 发送 JSON POST。模拟实现见 [support_api.py](../toolflow/support_api.py)。采用其他 RPC 或原生 SDK 时，按表中方法实现即可。
 
@@ -50,12 +64,19 @@ HTTP 适配器向基地址下的 `support/v1/` 发送 JSON POST。模拟实现�
 
 - `ticket` 至少含 `ticket_id`、`order_id`、`revision`、`owner` 和 `status`。只有助手持有的 `open` 或 `proposed` 工单可自动分析。`owner` 取 `agent` 或 `human`。
 - `order` 含 `order_id`、`version`、`status` 和 `items`。每条明细有正整数 `id`、`sku_id`、稳定的 `product_id`、`product_name`、`variant_label`、`qty`、`returned_qty` 和 `held_qty`。商品编号界定同款，显示名可重复。
-- `messages` 按发生顺序排列，含 `role` 和 `content`。角色 `customer` 表示客户，`agent` 表示客服。宿主应提供已授权且适用于模型的消息范围。
+- `messages` 按发生顺序排列，含 `role` 和 `content`。角色 `customer` 表示客户，`agent` 表示客服。宿主应预先剔除内部备注与无关信息。SDK 对既有协议默认将 `agent` 视为公开客服消息，可用 `customer_visible=false` 隐藏内部备注。消息正文可能包含客户主动提供的个人信息，接入方需要按业务要求脱敏。
 - 每个规格含 `sku_id`、`product_id`、`product_name`、`variant_label`、`available_qty` 和 `listed`。读取的库存仅用于提出候选，最终批准时还要再检查。
-- `draft.based_on` 取模型调用前记录的 `ticket_id`、`revision` 和 `order_version`。业务端在一个事务里比较版本并递增工单修订号。模型没有权限指定这些版本或金额。
+- `draft.based_on` 取模型调用前记录的 `ticket_id`、`revision` 和 `order_version`。业务端在一个事务里比较版本并将工单修订号加一，返回保存后的同一工单和订单快照。模型没有权限指定这些版本或金额。
 - `active_proposal` 可以为空。非空值至少提供 `proposal_id`、`params_hash`、`expected_order_version`、`risk_level`、`params`、`source` 和 `evidence_quote`。向批准人展示明细、金额、目标规格和风险原因。`params` 可重新解析为 [DraftProposal](../toolflow_support/models.py)。
 - `advice` 可以为空。非空时为 `answer`、`clarify`、`withdraw`、`handoff` 或 `wait` 之一，并附 `message`。这些内容供坐席查看，外发和真正的人工接管由宿主控制。
 - 错误使用相应的 HTTP 状态及 `{"code":"...","error":"..."}`。对账不一致使用 `READBACK_MISMATCH`，接入方应将案件暂停并提示人工核对。
+
+## 对话、审批与消息交付
+
+- `plan()` 返回原工单结构及 `reply` 和 `tools_used`。咨询时 `advice` 保留兼容，交易时 `active_proposal` 和 `reply` 同时返回。报价采用 `computed_charge_cents`、`computed_refund_cents` 和可选的商家商品描述 `customer_summary`，禁止把模型的 `reason` 当作报价。宿主应在报价事务中同时保存可见回复。不要再调用一次 `record_advice`，该操作会撤销待批提案。
+- 若客户发言由事件驱动，保存消息后获取该轮的版本，调用 `plan(ticket_id, expected_context=case_version(snapshot))`。快照被后来消息取代时停止处理。宿主仍须在写入事务中重新验证版本和处理人。
+- 本地工作台通过 `POST /api/tickets/{ticket_id}/session` 为当前工单创建模拟登录。客户页使用独立的 `X-ToolFlow-Session` 读取 `GET /api/chat` 或提交 `POST /api/chat`，请求体仅含 `content`。每个会话有效一小时，最多保存 128 个。坐席的 `messages` 和 `draft` 仍然分开。模拟站点运行在同一回环服务，任何能访问本机演示工作台的人都能打开模拟身份。生产接入必须使用商家已有的认证与授权。
+- 只有模拟客户入口自动展示模型的普通咨询文本。自由文本可能有事实错误，生产接入应按风险决定人工复核或自动发送。交易状态和金额以页面上独立的商家状态为准。确认后只有核对通过的回执才能生成成功回复，回放时不重复发布。真实外部渠道需要额外的消息去重与可靠投递机制。
 
 ## 一次确认的生命周期
 

@@ -8,6 +8,7 @@ import re
 import secrets
 import sqlite3
 import tempfile
+import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -17,7 +18,8 @@ from urllib.parse import parse_qs, urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .agent import CustomerServiceAgent
+from .agent import CustomerServiceAgent, case_version
+from .conversation import CustomerScope
 from .drafter import DrafterConfig
 from .engine import AfterSalesEngine
 from .lab.scenarios import SCENARIOS, run_scenarios
@@ -35,9 +37,10 @@ from .support_api import Request, serve_tool
 
 INDEX_HTML = Path(__file__).parent / "assets" / "index.html"
 LAB_HTML = INDEX_HTML.with_name("lab.html")
+CHAT_HTML = INDEX_HTML.with_name("chat.html")
 SKU_ROUTE = re.compile(r"^/api/sandbox/skus/([A-Za-z0-9_-]+)$")
 TICKET_ROUTE = re.compile(
-    r"^/api/tickets/([A-Za-z0-9_-]+)(?:/(messages|draft|proposals|execute|receipt|reject|owner|ship|payment))?$"
+    r"^/api/tickets/([A-Za-z0-9_-]+)(?:/(messages|session|draft|proposals|execute|receipt|reject|owner|ship|payment))?$"
 )
 
 
@@ -47,9 +50,14 @@ class NewTicketRequest(Request):
     customer_message: str = Field(min_length=1, max_length=8000)
 
 
-class MessageRequest(Request):
+class CustomerMessage(Request):
+    """登录身份和消息角色由宿主在服务器确定。"""
+
     content: str = Field(min_length=1, max_length=8000)
-    role: Literal["customer", "agent"] = "customer"
+
+
+class MessageRequest(CustomerMessage):
+    role: Literal["customer", "agent", "reply"] = "customer"
 
 
 class ShipmentRequest(Request):
@@ -105,6 +113,57 @@ class WorkbenchServer(ThreadingHTTPServer):
         self.sandbox = Sandbox(engine.store)
         self.lab_lock = Lock()
         self.token = secrets.token_urlsafe(32)
+        self.sessions: dict[str, tuple[float, CustomerScope]] = {}
+        self.session_lock = Lock()
+
+    def open_chat(self, ticket_id: str) -> str:
+        """仅本地演示坐席可以为所选工单签发独立的模拟登录凭据。"""
+        scope = CustomerScope.from_case(self.engine.get_ticket_detail(ticket_id))
+        token = secrets.token_urlsafe(32)
+        with self.session_lock:
+            if len(self.sessions) >= 128:
+                self.sessions.pop(next(iter(self.sessions)))
+            self.sessions[token] = (time.monotonic() + 3600, scope)
+        return token
+
+    def chat(
+        self, token: str, message: CustomerMessage | None = None
+    ) -> dict[str, Any]:
+        """处理一次会话请求，同一次发言只触发一次对应快照的分析。"""
+        with self.session_lock:
+            session = self.sessions.get(token)
+            if not session or session[0] <= time.monotonic():
+                raise WorkbenchError("CHAT_SESSION", "请从工作台重新打开客户对话", 403)
+            scope = session[1]
+        engine = AfterSalesEngine(self.engine.store, self.engine.policy, customer=scope)
+        tid = scope.ticket_id
+        if message is None:
+            return scope.view(engine.get_ticket_detail(tid))
+        try:
+            detail = engine.add_message(tid, message.content, actor="customer")
+            if (
+                detail["ticket"]["owner"] == "agent"
+                and detail["ticket"]["status"] == "open"
+            ):
+                agent = CustomerServiceAgent(
+                    engine, self.drafter_config, transport=self.agent.transport
+                )
+                detail = agent.plan(tid, expected_context=case_version(detail))
+            return scope.view(detail)
+        except WorkbenchError as error:
+            if error.code in {"CUSTOMER_SCOPE", "TICKET_NOT_FOUND", "EMPTY_MESSAGE"}:
+                raise
+            view = scope.view(engine.get_ticket_detail(tid))
+            if error.code in {
+                "STALE_CONTEXT",
+                "CASE_PAUSED",
+                "HUMAN_TAKEOVER",
+                "ORDER_VERSION_CONFLICT",
+            }:
+                view["notice"] = "处理状态已变化，请查看最新消息。"
+            else:
+                view["notice"] = "已收到消息，暂时无法自动处理，请等待客服核对。"
+            return view
 
     def serve_forever(self, poll_interval: float = 0.5) -> None:
         """由独立线程补扫到期预留，关闭服务时等待当前批次退出。"""
@@ -115,11 +174,15 @@ class WorkbenchServer(ThreadingHTTPServer):
                 try:
                     self.engine.recover_pending()
                 except (WorkbenchError, sqlite3.Error):
-                    logging.exception("模拟回执核对失败，下轮重新核对")
+                    logging.getLogger(__name__).exception(
+                        "模拟回执核对失败，下轮重新核对"
+                    )
                 try:
                     self.sandbox.expire_due()
                 except (WorkbenchError, sqlite3.Error):
-                    logging.exception("模拟预留扫描失败，下轮重新核对")
+                    logging.getLogger(__name__).exception(
+                        "模拟预留扫描失败，下轮重新核对"
+                    )
                 stopped.wait(15.0)
 
         worker = Thread(target=sweep, daemon=True, name="toolflow-expiry")
@@ -181,16 +244,44 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             raise WorkbenchError("INVALID_BODY", "请求体必须是 JSON 对象")
         return data
 
+    def _chat_request(self, *, send: bool) -> None:
+        """独立的客户接口。不允许使用坐席令牌代替客户会话。"""
+        if not self._host_allowed():
+            self._send_json(
+                403, {"code": "FORBIDDEN_ORIGIN", "error": "仅允许本机同源请求"}
+            )
+            return
+        try:
+            token = self.headers.get("X-ToolFlow-Session", "")
+            message = (
+                CustomerMessage.model_validate(self._read_json()) if send else None
+            )
+            self._send_json(200, self.server.chat(token, message))
+        except WorkbenchError as error:
+            self._send_json(error.status, error.to_dict())
+        except (ValidationError, ValueError):
+            self._send_json(400, {"code": "INVALID_CHAT", "error": "请仅提交消息正文"})
+        except Exception:
+            logging.getLogger(__name__).exception("客户会话请求失败")
+            self._send_json(
+                500, {"code": "CHAT_ERROR", "error": "请刷新查看最新记录，请勿重复发送"}
+            )
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
-        if path in {"/", "/lab"}:
+        if path == "/api/chat":
+            self._chat_request(send=False)
+            return
+        if path in {"/", "/lab", "/chat"}:
             if not self._host_allowed():
                 self._send_json(
                     403, {"code": "FORBIDDEN_ORIGIN", "error": "仅允许本机同源请求"}
                 )
                 return
-            body = (LAB_HTML if path == "/lab" else INDEX_HTML).read_bytes()
+            body = {"/": INDEX_HTML, "/lab": LAB_HTML, "/chat": CHAT_HTML}[
+                path
+            ].read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -215,6 +306,10 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 {
                     "token": self.server.token,
                     "llm_enabled": self.server.drafter_config.enabled,
+                    "llm_configured": bool(
+                        self.server.drafter_config.base_url
+                        or self.server.drafter_config.model
+                    ),
                     "llm_model": self.server.drafter_config.model
                     if self.server.drafter_config.enabled
                     else None,
@@ -269,11 +364,15 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         except WorkbenchError as error:
             self._send_json(error.status, error.to_dict())
         except Exception as error:
+            logging.getLogger(__name__).exception("本机工作台处理请求失败")
             self._send_json(
                 500, {"code": "INTERNAL_ERROR", "error": type(error).__name__}
             )
 
     def do_POST(self) -> None:
+        if urlparse(self.path).path == "/api/chat":
+            self._chat_request(send=True)
+            return
         if not self._authorized():
             return
         path = urlparse(self.path).path
@@ -348,7 +447,10 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 return
 
             ticket_id, action = match.group(1), match.group(2)
-            if action == "messages":
+            if action == "session":
+                Request.model_validate(data)
+                self._send_json(200, {"session": self.server.open_chat(ticket_id)})
+            elif action == "messages":
                 message = MessageRequest.model_validate(data)
                 detail = engine.add_message(ticket_id, **message.model_dump())
                 self._send_json(200, detail)
@@ -434,6 +536,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         ) as error:
             self._send_json(400, {"code": "VALIDATION_ERROR", "error": str(error)})
         except Exception as error:
+            logging.getLogger(__name__).exception("本机工作台处理请求失败")
             self._send_json(
                 500, {"code": "INTERNAL_ERROR", "error": type(error).__name__}
             )

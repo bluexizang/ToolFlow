@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>我的售后 · ToolFlow</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#eef2f7;color:#15243c;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{display:flex;flex-direction:column;height:100vh;height:100dvh;max-width:680px;margin:auto;background:#f7f9fc;box-shadow:0 0 48px #253b5712}
+header,footer{background:white;padding:20px 24px}
+header{border-bottom:1px solid #e0e6ef}
+.row,form{display:flex;align-items:center;gap:10px}
+.row{justify-content:space-between}
+h1{font-size:21px;letter-spacing:.05em;margin:0}
+small,#order,#notice{font-size:13px;color:#526781}
+#status{font-size:13px;font-weight:600;color:#125855;background:#def5ee;border-radius:16px;padding:4px 12px}
+#settlement{margin-top:8px;font-size:14px;font-weight:600;color:#125855}
+#order{margin:14px 0 3px;font-variant-numeric:tabular-nums}
+#items{font-size:14px;color:#354c6a;overflow:auto;max-height:13vh}
+#thread{flex:1;overflow:auto;padding:22px 18px;scrollbar-width:thin}
+article{width:fit-content;max-width:85%;margin-bottom:20px}
+article div{background:white;padding:12px 16px;border-radius:4px 18px 18px;box-shadow:0 2px 5px #1029430c;white-space:pre-wrap;overflow-wrap:anywhere}
+article small{display:block;margin:0 5px 4px}
+.customer{margin-left:auto}
+.customer small{text-align:right}
+.customer div{background:#2455b4;color:white;border-radius:18px 4px 18px 18px}
+footer{border-top:1px solid #e0e6ef;padding-bottom:max(18px,env(safe-area-inset-bottom))}
+#notice{margin-bottom:10px;line-height:1.5}
+textarea,button{font:inherit;border-radius:12px}
+textarea{flex:1;min-width:0;resize:none;outline-color:#2455b4;background:#f7f9fc;border:1px solid #d4deec;padding:10px 12px;font-size:16px}
+button{cursor:pointer;padding:11px 19px;color:white;background:#2455b4;font-weight:600;border:0}
+button:disabled{opacity:.5;cursor:default}
+@media(max-width:540px){header,footer{padding:15px 16px}#thread{padding:18px 14px}article{max-width:91%}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="row"><h1>我的售后</h1><span id="status">连接中</span></div>
+<div id="order"></div>
+<div id="items"></div>
+<div id="settlement" hidden></div>
+</header>
+<section id="thread" role="log" aria-label="售后对话"></section>
+<footer>
+<div id="notice" role="status">正在加载对话…</div>
+<form><textarea aria-label="输入售后问题" id="content" rows="2" maxlength="8000" placeholder="告诉我们您需要什么帮助" disabled></textarea>
+<button id="send" type="submit" disabled>发送</button></form>
+</footer>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+if(location.hash){
+  sessionStorage.setItem("customerSession",location.hash.slice(1));
+  history.replaceState(null,"","/chat");
+}
+const token=sessionStorage.getItem("customerSession");
+const labels={open:"处理中",proposed:"待客服确认",human:"人工处理中",verifying:"正在核对",awaiting_payment:"已预留 · 待补款",resolved:"已处理",needs_reconciliation:"待人工核对",rejected:"未通过"};
+const notes={open:"模拟登录 · 客服回复仅供参考，交易结果以系统核对为准。",proposed:"方案尚未执行。发送新消息将撤下旧方案，重新分析需求。",awaiting_payment:"换货尚未完成。发送新消息将暂停自动换货，转人工核对。",human:"人工客服已接管，助手暂停自动回复。",verifying:"正在核对原操作，请勿重复提交。",resolved:"本次售后已处理完毕。",needs_reconciliation:"请等待人工核对，勿重复付款。",rejected:"本次申请未通过。"};
+let busy=false,seq=0,closed=true,last="",currentStatus="",notice="";
+function render(data){
+  $("status").textContent=labels[data.status]||"处理中";
+  $("order").textContent="模拟登录  ·  订单 "+data.order_id;
+  $("items").replaceChildren(...data.items.map(i=>{
+    const row=document.createElement("div");
+    row.textContent=i.product_name+" · "+i.variant_label+" × "+i.qty;
+    return row;
+  }));
+  $("settlement").hidden=!data.settlement;
+  if(data.settlement){
+    const {charge_cents:charge,refund_cents:refund}=data.settlement;
+    const fact=charge ? "需补款 ¥"+(charge/100).toFixed(2) : refund ? "预计退回 ¥"+(refund/100).toFixed(2) : "无需补差";
+    $("settlement").textContent=(data.status==="proposed"?"商家报价 · ":"预留已核对 · ")+fact;
+  }
+  const state=JSON.stringify(data.messages);
+  if(state!==last){
+    const thread=$("thread");
+    thread.replaceChildren();
+    for(const m of data.messages){
+      const entry=document.createElement("article"),who=document.createElement("small"),bubble=document.createElement("div");
+      entry.className=m.role;
+      who.textContent=m.role==="customer"?"我":"售后客服";
+      bubble.textContent=m.content;
+      entry.append(who,bubble);
+      thread.append(entry);
+    }
+    thread.scrollTop=thread.scrollHeight;
+  }
+  if(state!==last||currentStatus!==data.status) notice="";
+  currentStatus=data.status;
+  last=state;
+  if(data.notice) notice=data.notice;
+  $("notice").textContent=notice||notes[data.status]||"";
+  closed=!["open","proposed","human","awaiting_payment"].includes(data.status);
+}
+async function sync(content){
+  if(busy) return;
+  const turn=++seq;
+  if(content){
+    busy=true;
+    $("content").disabled=$("send").disabled=true;
+    $("notice").textContent="消息已提交，正在处理…";
+  }
+  try{
+    const res=await fetch("/api/chat",{method:content?"POST":"GET",
+      headers:{"X-ToolFlow-Session":token||"","Content-Type":"application/json"},
+      body:content?JSON.stringify({content}):undefined});
+    const data=await res.json();
+    if(turn!==seq) return;
+    if(!res.ok){if(res.status===403) closed=true;throw new Error(data.error);}
+    if(content) $("content").value="";
+    render(data);
+  }catch(e){if(turn===seq) $("notice").textContent=e.message||"连接中断，请核对消息记录。";}
+  finally{
+    if(turn===seq){
+      busy=false;
+      $("content").disabled=$("send").disabled=closed;
+      if(content&&!closed) $("content").focus();
+    }
+  }
+}
+document.querySelector("form").onsubmit=e=>{
+  e.preventDefault();
+  const text=$("content").value.trim();
+  if(text&&!closed) sync(text);
+};
+$("content").onkeydown=e=>{
+  if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing){e.preventDefault();$("send").click();}
+};
+sync();
+setInterval(()=>{if(!document.hidden) sync();},3500);
+window.addEventListener("focus",()=>sync());
+</script>
+</body>
+</html>

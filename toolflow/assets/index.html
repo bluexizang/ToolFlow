@@ -236,6 +236,7 @@
     <div class="panel-head">
       <span id="midTitle">客户对话</span>
       <div class="row">
+        <button id="btnChat" disabled>客户视角 ↗</button>
         <button id="btnOwner" disabled>人工接管</button>
         <button id="btnDraft" class="primary" disabled>分析诉求</button>
       </div>
@@ -245,7 +246,8 @@
       <div class="row">
         <select id="msgRole" style="width: 110px">
           <option value="customer">模拟客户</option>
-          <option value="agent">客服备注</option>
+          <option value="reply">回复客户</option>
+          <option value="agent">内部备注</option>
         </select>
         <input id="msgInput" placeholder="追加消息（客户新消息会自动令未执行的旧方案失效）" />
         <button id="btnSendMsg" class="primary" disabled>发送</button>
@@ -397,7 +399,7 @@
       $("rightPane").replaceChildren();
     }
     activeTicketId = id;
-    $("btnDraft").disabled=$("btnSendMsg").disabled=$("btnOwner").disabled=true;
+    $("btnChat").disabled=$("btnDraft").disabled=$("btnSendMsg").disabled=$("btnOwner").disabled=true;
     try {
       const [detail, catalog] = await Promise.all([
         api(`/api/tickets/${encodeURIComponent(id)}`), api("/api/skus")
@@ -428,6 +430,7 @@
     $("midTitle").textContent = `${ticket.ticket_id} · ${ticket.subject}`;
     $("btnDraft").disabled = closed || human || busyDrafts.has(ticket.ticket_id) || ticket.status==="rejected";
     $("btnDraft").textContent = busyDrafts.has(ticket.ticket_id) ? "分析中…" : "分析诉求";
+    $("btnChat").disabled = false;
     $("btnOwner").disabled = closed || ticket.status==="rejected";
     $("btnOwner").textContent = human ? "交还助手" : "人工接管";
     $("btnSendMsg").disabled = closed && ticket.status!=="awaiting_payment";
@@ -437,16 +440,18 @@
     const msgHtml = messages.map((m) => `
       <div class="msg ${esc(m.role)}">
         <div class="msg-role">
-          <span>${m.role === "customer" ? "客户" : m.role === "agent" ? "客服" : "系统"}</span>
+          <span>${m.role === "customer" ? "客户" : m.role === "agent" ? (m.customer_visible ? "客服 · 已发送" : "内部备注") : "系统"}</span>
           <span>${esc(localTime(m.created_at))}</span>
         </div>
         <div>${esc(m.content)}</div>
       </div>`).join("");
     const auditHtml = audits.slice(0, 8).map((a) => `
       <div class="audit-line">${esc(localTime(a.created_at))} · <b>${esc(labels[a.event_type]||a.event_type)}</b> · ${esc(a.payload?.code||actorLabel[a.actor]||a.actor)}</div>`).join("");
-    const advice = d.advice ? `<div class="assistant-note">
-      <b>${esc(({clarify:"需要澄清",answer:"建议回复",handoff:"建议转人工",wait:"等待",withdraw:"已撤回"})[d.advice.action])}</b>
-      <div>${esc(d.advice.message)}</div><small>仅供客服参考，未发送给客户</small></div>` : "";
+    const last = messages.at(-1);
+    const delivered = p?.customer_notified || (last?.customer_visible && last.content === d.reply?.message);
+    const advice = d.reply && !delivered ? `<div class="assistant-note">
+      <b>${esc(p ? "报价回复" : ({clarify:"需要澄清",answer:"建议回复",handoff:"建议转人工",wait:"等待",withdraw:"已撤回"})[d.reply.action])}</b>
+      <div>${esc(d.reply.message)}</div><small>仅供客服参考，未发送给客户</small></div>` : "";
     $("messagePane").innerHTML = msgHtml + advice + `
       <div class="context">${human?"人工接管中 · 助手暂停":"客服助手"} · 工单版本 ${ticket.revision}</div>
       <div class="section" style="margin-top:14px"><h4>最近操作</h4>${auditHtml || '<div class="muted">无</div>'}</div>`;
@@ -625,6 +630,27 @@
     };
   }
 
+  $("btnChat").onclick=async()=>{
+    const id=activeTicketId;
+    if(!id || !activeDetail) return;
+    const win=window.open("about:blank","_blank");
+    if(!win) return toast("请允许新窗口以打开客户视角",true);
+    win.opener=null;
+    try {
+      const data=await postTicket(id,"session",{});
+      win.location.replace("/chat#"+encodeURIComponent(data.session));
+    } catch(e) { win.close(); toast(e.message,true); }
+  };
+  window.addEventListener("focus",async()=>{
+    if(!activeDetail) return;
+    const id=activeTicketId,rev=activeDetail.ticket.revision;
+    try{
+      const current=await api("/api/tickets/"+encodeURIComponent(id));
+      if(activeTicketId===id && current.ticket.revision!==rev){
+        toast("客户对话有更新，请刷新后核对最新诉求");
+      }
+    } catch(e){toast(e.message,true);}
+  });
   $("btnOwner").onclick=async()=>{
     if(!activeDetail) return;
     const ticket=activeDetail.ticket;
@@ -647,7 +673,8 @@
     $("btnDraft").textContent="分析中…";
     try{
       const data=await postTicket(id,"draft",{});
-      if(activeTicketId===id) toast(data.advice?"已生成客服建议，未更改订单":"已生成待确认方案");
+      const trace=data.tools_used?.length ? " · 查询 "+data.tools_used.join(" → ") : "";
+      if(activeTicketId===id) toast((data.advice?"已生成客服建议，未更改订单":"已生成报价与待确认方案")+trace);
     }catch(e){if(activeTicketId===id) toast(e.message,true);}
     finally{busyDrafts.delete(id);await reloadAfterChange(id);}
   };
@@ -658,7 +685,7 @@
     try{
       await postTicket(id,"messages",{role,content});
       if(activeTicketId===id && $("msgInput").value.trim()===content) $("msgInput").value="";
-      toast(role==="customer"?"客户消息已记录，请重新分析最新诉求":"客服备注已记录");
+      toast(role==="customer"?"客户消息已记录，请重新分析最新诉求":role==="reply"?"已回复客户":"内部备注已记录");
     }catch(e){toast(e.message,true);}
     finally{await reloadAfterChange(id);}
   };
@@ -702,7 +729,7 @@ ORD-20261206,红轴换青轴,想把机械键盘换成青轴白色无背光</text
     try {
       const boot = await fetch("/api/bootstrap").then((r) => r.json());
       token = boot.token;
-      $("llmTag").textContent = boot.llm_enabled ? `AI: ${boot.llm_model}` : "离线模式";
+      $("llmTag").textContent = boot.llm_enabled ? `AI · ${boot.llm_model}` : (boot.llm_configured ? "模型配置不完整" : "离线模式");
       await refreshDashboard();
       const requested=new URLSearchParams(location.search).get("ticket");
       if(requested && /^[A-Za-z0-9_-]{1,128}$/.test(requested)) await selectTicket(requested);

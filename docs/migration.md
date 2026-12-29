@@ -1,5 +1,9 @@
 # 版本与迁移
 
+## 已有 v2.1 演示库启用客户对话
+
+打开 SQLite 演示库时增量增加 `ticket_messages.customer_visible`、`proposals.customer_summary` 和 `proposals.customer_notified`。旧客户发言继续可见，过去的坐席备注和系统明细保持私有。历史方案保留原始指纹，不补发旧报价、旧回执或内部记录。演示登录凭据仅保存在服务进程中，重启后从工作台重新打开客户视角即可。
+
 ## v2 工作台迁移到 v2.1
 
 接入方可单独安装 `toolflow-support`，使用 [接入合约](integration.md)。旧的 `toolflow` 包保留工作台、本机业务引擎及部分兼容导入路径。选择演示库时请区分两个位置。

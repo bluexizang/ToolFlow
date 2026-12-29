@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
-from typing import Any, Callable
+from typing import Any
 from unittest.mock import patch
 
 import httpx
@@ -133,7 +135,22 @@ class Experiment:
         started, release = Event(), Event()
         tid = "TK-1002"
 
-        def model(_request: httpx.Request) -> httpx.Response:
+        def model(request: httpx.Request) -> httpx.Response:
+            messages = json.loads(request.content)["messages"]
+            if messages[-1]["role"] == "user":
+                query = {
+                    "id": "order",
+                    "type": "function",
+                    "function": {"name": "get_order", "arguments": "{}"},
+                }
+                return httpx.Response(
+                    200, json={"choices": [{"message": {"tool_calls": [query]}}]}
+                )
+            require(messages[-1].get("tool_call_id") == "order", "未收到订单查询结果")
+            require(
+                json.loads(messages[-1]["content"])["status"] == "pending_shipment",
+                "订单状态错误",
+            )
             started.set()
             require(release.wait(15), "模拟模型等待超时")
             return httpx.Response(
@@ -152,7 +169,7 @@ class Experiment:
             task = pool.submit(agent.plan, tid)
             try:
                 require(started.wait(15), "模型未到达同步点")
-                self.trace.append("助手已读取取消诉求，模型尚未返回")
+                self.trace.append("模型已收到订单查询结果，尚未返回草案")
                 if takeover:
                     ticket = self.engine.get_ticket_detail(tid)["ticket"]
                     self.engine.set_owner(tid, "human", ticket["revision"])
@@ -561,7 +578,7 @@ def run_scenarios(
             except (AssertionError, WorkbenchError) as error:
                 record.update(passed=False, error=str(error))
             except Exception as error:
-                logging.exception("演练 %s 中断", name)
+                logging.getLogger(__name__).exception("演练 %s 中断", name)
                 record.update(passed=False, error=f"演练中断 ({type(error).__name__})")
             else:
                 record.update(passed=True)

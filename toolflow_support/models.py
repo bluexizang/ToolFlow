@@ -84,7 +84,7 @@ class CaseVersion(BaseModel):
 
 
 class ServiceReply(BaseModel):
-    """无需提交交易的客服回复建议，只展示在工作台。"""
+    """一条客服回复，由宿主决定展示或发送。"""
 
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     action: Literal["answer", "clarify", "withdraw", "handoff", "wait"]

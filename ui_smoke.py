@@ -79,6 +79,25 @@ def verify_workbench(folder: Path) -> None:
                 )
                 desk.locator("[data-id=TK-1003]").click()
                 expect(desk.locator("#midTitle")).to_contain_text("TK-1003")
+                with ctx.expect_page() as chat_page:
+                    desk.locator("#btnChat").click()
+                chat = chat_page.value
+                chat.on("pageerror", page_error)
+                chat.set_viewport_size({"width": 375, "height": 812})
+                expect(chat.locator("#order")).to_contain_text("ORD-20261203")
+                chat.locator("#content").fill("只把护眼台灯换成深空灰")
+                chat.locator("#send").click()
+                expect(chat.locator("#thread")).to_contain_text("¥20.00")
+                expect(chat.locator("#settlement")).to_contain_text("¥20.00")
+                assert (
+                    chat.evaluate(
+                        "document.documentElement.scrollWidth-window.innerWidth"
+                    )
+                    == 0
+                )
+                chat.screenshot(path=folder / "chat-quote.png", full_page=True)
+                desk.locator("#btnRefresh").click()
+                expect(desk.locator("#messagePane")).to_contain_text("客服 · 已发送")
                 lab.locator("[data-tab=catalog]").click()
                 lab.locator("#chooser").select_option("SKU-LMP-GRY")
                 lab.locator("#price").fill("299")
@@ -87,6 +106,8 @@ def verify_workbench(folder: Path) -> None:
                 desk.locator("#btnApprove").click()
                 expect(desk.locator(".money-card.charge b")).to_have_text("¥40.00")
                 assert not engine.list_ledger()
+                chat.reload()
+                expect(chat.locator("#thread")).to_contain_text("¥40.00")
                 desk.locator("#btnApprove").click()
                 expect(desk.locator("#pay")).to_be_visible()
                 assert engine.dashboard()["awaiting_payment"] == 1
@@ -95,6 +116,12 @@ def verify_workbench(folder: Path) -> None:
                 desk.locator("#pay").click()
                 expect(desk.locator("#kResolved")).to_have_text("1")
                 assert engine.dashboard()["awaiting_payment"] == 0
+                chat.reload()
+                expect(chat.locator("#thread")).to_contain_text("换货已完成")
+                expect(chat.locator("#send")).to_be_disabled()
+                expect(chat.locator("#settlement")).to_be_hidden()
+                chat.screenshot(path=folder / "chat-paid.png", full_page=True)
+                chat.close()
                 lab.locator("#reload").click()
                 expect(lab.locator("#movements")).to_contain_text("预留")
                 lab.locator("summary").last.click()
